@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { computeBalances, expenseKrw, expenseSharesKrw, minTransfers, referenceRate } from './settle'
-import type { Expense, Trip } from './types'
+import type { CountedExpense, Expense, Trip } from './types'
 
 const trip: Trip = {
   id: 't',
@@ -10,7 +10,7 @@ const trip: Trip = {
 }
 let n = 0
 const order = trip.members.map((m) => m.id)
-const exp = (p: Partial<Expense>): Expense => ({
+const exp = (p: Partial<CountedExpense>): CountedExpense => ({
   id: `e${n++}`,
   payerId: 'a',
   store: '',
@@ -20,6 +20,7 @@ const exp = (p: Partial<Expense>): Expense => ({
   krwPerJpyE4: 91234, // 1엔 = 9.1234원
   participantIds: ['a', 'b', 'c', 'd'],
   split: { kind: 'equal' },
+  scanStatus: 'none',
   createdAt: '',
   ...p,
 })
@@ -76,6 +77,19 @@ describe('지출별 환율', () => {
         exp({ date: '2026-12-18', krwPerJpyE4: 90000 }),
       ]),
     ).toBe(80000)
+  })
+})
+
+describe('금액이 없는 지출(분석 중·확인 필요)', () => {
+  it('정산에서 빠지고, 나머지로만 계산한다', () => {
+    const done = exp({ payerId: 'a', amount: 4000 })
+    const pending: Expense = { ...exp({ payerId: 'b' }), amount: null, scanStatus: 'pending' }
+    const review: Expense = { ...exp({ payerId: 'c' }), amount: null, scanStatus: 'needs_review' }
+    expect(computeBalances(trip, [done, pending, review])).toEqual(computeBalances(trip, [done]))
+  })
+  it('사람이 금액을 넣었으면 분석 중이어도 정산에 들어간다', () => {
+    const manual = exp({ payerId: 'b', amount: 4000, scanStatus: 'scanning' })
+    expect(computeBalances(trip, [manual]).find((b) => b.memberId === 'b')!.paidKrw).toBe(expenseKrw(manual))
   })
 })
 

@@ -15,7 +15,6 @@ const rate = z.number().int().min(1).max(100_000_000)
 
 export const memberNameSchema = z.object({ name: z.string().trim().min(1).max(20) })
 export const loginSchema = z.object({ password: z.string().min(1).max(200) })
-export const scanSchema = z.object({ path: z.string().max(200) })
 export const redeemSchema = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/) })
 
 const itemSchema = z.object({
@@ -32,7 +31,8 @@ export const expenseSchema = z.object({
   payerId: z.string(),
   store: z.string().trim().max(100),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  amount: money,
+  /** null: 사진만 올리고 금액은 자동 분석에 맡김 (사진이 있어야 한다) */
+  amount: money.nullable(),
   currency: z.enum(['JPY', 'KRW']),
   /** 없으면 서버가 환율 API → 그 방의 마지막 환율 순으로 채운다 */
   krwPerJpyE4: rate.optional(),
@@ -60,5 +60,7 @@ export function checkAgainstTrip(trip: Trip, e: ExpenseInput): string | null {
   if (e.split.kind === 'items' && !e.split.items.every((it) => all(it.memberIds)))
     return '품목의 먹은 사람이 올바르지 않아요'
   if (e.receiptPath !== undefined && !receiptPathOk(trip.id, e.receiptPath)) return '영수증 경로가 올바르지 않아요'
+  if (e.amount === null && !e.receiptPath) return '금액을 입력하거나 영수증 사진을 올려 주세요'
+  if (e.amount === null && e.split.kind === 'items') return '품목별로 나누려면 금액이 필요해요'
   return null
 }

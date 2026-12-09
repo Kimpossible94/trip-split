@@ -1,5 +1,5 @@
 import { allocate, assertInt, splitEvenly } from './money.js'
-import type { Expense, ExpenseItem, Shares } from './types'
+import type { CountedExpense, ExpenseItem, Shares } from './types'
 
 /** ids를 멤버 순서대로 정렬 (나머지 배분을 결정적으로 만들기 위해) */
 export function orderBy(ids: string[], memberOrder: string[]): string[] {
@@ -59,7 +59,7 @@ function pruneZero(s: Shares, order: string[]): Shares {
 }
 
 /** 지출 한 건의 사람별 몫 (지출 통화 기준). 합 = expense.amount */
-export function expenseShares(expense: Expense, memberOrder: string[]): Shares {
+export function expenseShares(expense: CountedExpense, memberOrder: string[]): Shares {
   if (expense.split.kind === 'items') {
     return splitByItems(expense.amount, expense.split.items, memberOrder, expense.participantIds)
   }

@@ -26,6 +26,11 @@ function safeEqual(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y)
 }
 
+/** 내부(cron) 엔드포인트의 공유 비밀 확인. 길이를 숨기려고 해시끼리 비교한다 */
+export function cronSecretMatches(given: string | null, expected: string): boolean {
+  return given !== null && safeEqual(sha256hex(given), sha256hex(expected))
+}
+
 /** 쿠키 값: <sessionId>.<HMAC(kind:sessionId)> */
 export function signSession(secret: string, kind: SessionKind, id: string): string {
   return `${id}.${hmac(secret, `${kind}:${id}`)}`

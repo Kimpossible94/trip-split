@@ -6,7 +6,9 @@ import type { ReceiptScan, ScanResult } from '../src/lib/receipt.js'
  * 영수증 인식 (Gemini API 무료 티어). 모델·옵션은 구현 시점 공식 문서와 SDK 타입으로 확인함:
  * - 모델: 무료 티어, generateContent 지원 (models.get으로 확인). 기본은 빠른 gemini-3.5-flash-lite.
  *   혼잡(503)·타임아웃이면 응답이 빠른 gemini-3.6-flash(thinking 최소)로 한 번만 다시 시도한다.
- *   3.8-flash는 실측 20초 이상이라 폴백에서도 뺐다. 최악의 대기는 기본 6초 + 폴백 15초 ≈ 20초
+ *   3.8-flash는 실측 20초 이상이라 폴백에서도 뺐다.
+ *   분석은 응답 뒤(비동기)에 하므로 사람이 기다리지 않는다. 타임아웃 합(50초)은 잠금(LEASE_MS)과
+ *   함수 최대 시간(vercel.json maxDuration 60초)보다 짧아야 한다
  * - 구조화 출력: responseMimeType 'application/json' + responseJsonSchema (zod 스키마에서 생성)
  */
 export interface ModelPlan {
@@ -14,9 +16,9 @@ export interface ModelPlan {
   timeoutMs: number
   thinkingLevel: ThinkingLevel
 }
-export const PRIMARY: ModelPlan = { model: 'gemini-3.5-flash-lite', timeoutMs: 6_000, thinkingLevel: ThinkingLevel.LOW }
+export const PRIMARY: ModelPlan = { model: 'gemini-3.5-flash-lite', timeoutMs: 20_000, thinkingLevel: ThinkingLevel.LOW }
 /** 기본 모델이 붐비거나(503) 느릴 때 한 번만 다시 시도하는 모델 */
-export const FALLBACK: ModelPlan = { model: 'gemini-3.6-flash', timeoutMs: 15_000, thinkingLevel: ThinkingLevel.MINIMAL }
+export const FALLBACK: ModelPlan = { model: 'gemini-3.6-flash', timeoutMs: 30_000, thinkingLevel: ThinkingLevel.MINIMAL }
 
 const int = z.number().int()
 export const receiptScanSchema = z.object({

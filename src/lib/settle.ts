@@ -1,9 +1,9 @@
 import { allocate, toKrw } from './money.js'
 import { expenseShares } from './split.js'
-import type { Expense, Shares, Trip } from './types'
+import { isCounted, type CountedExpense, type Expense, type Shares, type Trip } from './types.js'
 
 /** 지출 총액의 원화 금액 (지출에 저장된 환율로) */
-export function expenseKrw(e: Expense): number {
+export function expenseKrw(e: CountedExpense): number {
   if (e.currency === 'KRW') return e.amount
   if (!e.krwPerJpyE4) throw new Error(`expense ${e.id} has no exchange rate`)
   return toKrw(e.amount, e.currency, e.krwPerJpyE4)
@@ -37,7 +37,7 @@ export interface Transfer {
  * 지출 한 건의 원화 몫. 총액을 먼저 원화로 바꾸고(반올림 1회),
  * 그 원화 총액을 원래 통화 몫의 비율로 다시 나눈다 → 합 = 원화 총액
  */
-export function expenseSharesKrw(expense: Expense, memberOrder: string[]): Shares {
+export function expenseSharesKrw(expense: CountedExpense, memberOrder: string[]): Shares {
   const shares = expenseShares(expense, memberOrder)
   if (expense.currency === 'KRW') return shares
   const totalKrw = expenseKrw(expense)
@@ -64,7 +64,8 @@ export function computeBalances(trip: Pick<Trip, 'members'>, expenses: Expense[]
     paid[m.id] = 0
     owed[m.id] = 0
   }
-  for (const e of expenses) {
+  // 금액이 아직 없는 지출(사진만 올리고 분석 전·확인 필요)은 정산에서 뺀다
+  for (const e of expenses.filter(isCounted)) {
     if (!(e.payerId in paid)) throw new Error(`unknown payer: ${e.payerId}`)
     paid[e.payerId] += expenseKrw(e)
     for (const [id, v] of Object.entries(expenseSharesKrw(e, order))) owed[id] += v

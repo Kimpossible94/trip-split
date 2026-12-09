@@ -8,6 +8,8 @@ export interface ServerConfig {
   sessionSecret: string
   /** 없으면 영수증 인식만 꺼진다 (직접 입력은 그대로) */
   geminiApiKey: string | null
+  /** pg_cron → /api/internal/scan-due 공유 비밀. 없으면 그 엔드포인트가 꺼진다 (재시도는 앱을 열 때만) */
+  cronSecret: string | null
 }
 
 const REQUIRED = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'ADMIN_PASSWORD', 'SESSION_SECRET'] as const
@@ -44,6 +46,8 @@ export function readServerConfig(env: Record<string, string | undefined>): Serve
 
   const sessionSecret = env.SESSION_SECRET!
   if (sessionSecret.length < 32) throw new Error('SESSION_SECRET은 32자 이상이어야 해요')
+  const cronSecret = env.CRON_SECRET?.trim() || null
+  if (cronSecret && cronSecret.length < 32) throw new Error('CRON_SECRET은 32자 이상이어야 해요')
 
   return {
     // 대시보드에서 REST 주소(…/rest/v1/)를 그대로 복사해 넣는 경우가 많아 origin만 쓴다
@@ -52,5 +56,6 @@ export function readServerConfig(env: Record<string, string | undefined>): Serve
     adminPassword: env.ADMIN_PASSWORD!,
     sessionSecret,
     geminiApiKey: env.GEMINI_API_KEY?.trim() || null,
+    cronSecret,
   }
 }

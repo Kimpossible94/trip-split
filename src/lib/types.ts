@@ -1,4 +1,12 @@
+import type { ReceiptScan, ScanFailReason } from './receipt'
+
 export type Currency = 'JPY' | 'KRW'
+
+/**
+ * 영수증 자동 분석 상태.
+ * none: 분석 안 함(직접 입력) · pending: 대기 · scanning: 분석 중 · done: 완료 · needs_review: 확인 필요(재시도 소진)
+ */
+export type ScanStatus = 'none' | 'pending' | 'scanning' | 'done' | 'needs_review'
 
 export interface Member {
   id: string
@@ -33,8 +41,8 @@ export interface Expense {
   store: string
   /** YYYY-MM-DD */
   date: string
-  /** 정수 엔 또는 정수 원 */
-  amount: number
+  /** 정수 엔 또는 정수 원. null: 사진만 올리고 아직 금액이 없음 (정산에서 제외) */
+  amount: number | null
   currency: Currency
   /** 이 지출의 환율: 1엔 = ?원의 10^4 배 정수 (9.1234원 → 91234). 엔화 지출에는 필수 */
   krwPerJpyE4?: number
@@ -44,8 +52,18 @@ export interface Expense {
   receiptPath?: string
   /** 응답에만 들어가는 짧은 서명 URL. 저장하지 않는다 */
   receiptUrl?: string
+  /** 영수증 자동 분석 (서버가 관리, 화면에서 보내도 무시) */
+  scanStatus: ScanStatus
+  /** 마지막 분석 실패 사유 (확인 필요일 때 보여준다). need_rate: 엔화인데 환율이 없음 */
+  scanError?: ScanFailReason | 'need_rate'
+  /** 분석 결과 (품목별로 나눌 때 품목을 채우는 데 쓴다) */
+  scanResult?: ReceiptScan
   createdAt: string
 }
+
+/** 금액이 정해져 정산에 들어가는 지출 */
+export type CountedExpense = Expense & { amount: number }
+export const isCounted = (e: Expense): e is CountedExpense => e.amount !== null
 
 /** 멤버 ID → 금액 */
 export type Shares = Record<string, number>

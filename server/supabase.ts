@@ -1,9 +1,21 @@
 import { createClient, type SupabaseClient, type SupabaseClientOptions } from '@supabase/supabase-js'
 import ws from 'ws'
-import type { Member, Trip } from '../src/lib/types.js'
+import { waitUntil } from '@vercel/functions'
+import type { ReceiptScan } from '../src/lib/receipt.js'
+import type { Member, ScanStatus, Trip } from '../src/lib/types.js'
 import { inviteStatus, newToken } from './auth.js'
 import { readServerConfig } from './config.js'
-import type { Deps, MemberStatus, ReceiptStore, Repo, SessionRecord, StoredExpense, TripSummary } from './ports.js'
+import type {
+  Deps,
+  MemberStatus,
+  ReceiptStore,
+  Repo,
+  ScanError,
+  ScanWrite,
+  SessionRecord,
+  StoredExpense,
+  TripSummary,
+} from './ports.js'
 import { fetchJpyKrwRate } from './rate.js'
 import { geminiScanner } from './scan.js'
 import { GoogleGenAI } from '@google/genai'
@@ -16,12 +28,18 @@ interface ExpenseRow {
   payer_id: string
   store: string
   date: string
-  amount: number
+  amount: number | null
   currency: StoredExpense['currency']
   krw_per_jpy_e4: number | null
   participant_ids: string[]
   split: StoredExpense['split']
   receipt_path: string | null
+  amount_manual: boolean
+  scan_status: ScanStatus
+  scan_error: ScanError | null
+  scan_result: ReceiptScan | null
+  scan_lock: string | null
+  updated_at: string
   created_at: string
 }
 
@@ -36,8 +54,28 @@ const toExpense = (r: ExpenseRow): StoredExpense => ({
   participantIds: r.participant_ids,
   split: r.split,
   ...(r.receipt_path ? { receiptPath: r.receipt_path } : {}),
+  amountManual: r.amount_manual,
+  scanStatus: r.scan_status,
+  ...(r.scan_error ? { scanError: r.scan_error } : {}),
+  ...(r.scan_result ? { scanResult: r.scan_result } : {}),
   createdAt: r.created_at,
 })
+
+/** 지출 저장 시 분석 컬럼 (scan이 없으면 건드리지 않는다) */
+const scanColumns = (scan: ScanWrite | undefined) =>
+  !scan
+    ? {}
+    : scan.kind === 'resolve'
+      ? { scan_status: 'done', scan_error: null }
+      : {
+          scan_status: scan.status,
+          scan_error: scan.error,
+          scan_result: null,
+          scan_attempts: 0,
+          scan_next_at: scan.nextAt?.toISOString() ?? null,
+          scan_lock: null,
+          scan_locked_until: null,
+        }
 
 /** 수정 가능한 컬럼 */
 const expensePatch = (e: StoredExpense) => ({
@@ -50,10 +88,12 @@ const expensePatch = (e: StoredExpense) => ({
   participant_ids: e.participantIds,
   split: e.split,
   receipt_path: e.receiptPath ?? null,
+  amount_manual: e.amountManual,
 })
 
 const EXP_COLS =
-  'id,trip_id,payer_id,store,date,amount,currency,krw_per_jpy_e4,participant_ids,split,receipt_path,created_at'
+  'id,trip_id,payer_id,store,date,amount,currency,krw_per_jpy_e4,participant_ids,split,receipt_path,' +
+  'amount_manual,scan_status,scan_error,scan_result,scan_lock,updated_at,created_at'
 
 type PgError = { message: string; code?: string } | null
 function check<T>(r: { data: T; error: PgError }): T {
@@ -284,11 +324,11 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       )
       return row ? toExpense(row) : null
     },
-    async updateExpense(tripId, e) {
+    async updateExpense(tripId, e, scan) {
       const row = check(
         await db
           .from('expenses')
-          .update({ ...expensePatch(e), updated_at: new Date().toISOString() })
+          .update({ ...expensePatch(e), ...scanColumns(scan), updated_at: new Date().toISOString() })
           .eq('trip_id', tripId)
           .eq('id', e.id)
           .select(EXP_COLS)
@@ -296,16 +336,86 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       )
       return row ? toExpense(row) : null
     },
-    async insertExpense(tripId, e) {
+    async insertExpense(tripId, e, scan) {
       const r = await db
         .from('expenses')
-        .insert({ id: e.id, trip_id: tripId, ...expensePatch(e) })
+        .insert({ id: e.id, trip_id: tripId, ...expensePatch(e), ...scanColumns(scan) })
         .select(EXP_COLS)
         .single<ExpenseRow>()
       if (r.error?.code === '23505') return 'conflict'
       const row = check(r)
       if (!row) throw new Error('supabase: insert returned no row')
       return toExpense(row)
+    },
+    async claimScans({ now, leaseMs, limit, maxAttempts, tripId, expenseId }) {
+      // 잠금은 DB 함수에서 한 번에 (for update skip locked): migrations/004_async_scan.sql
+      type Claimed = { id: string; trip_id: string; receipt_path: string; scan_attempts: number; scan_lock: string }
+      const rows = check(
+        await db.rpc('claim_receipt_scans', {
+          p_now: now.toISOString(),
+          p_lease_seconds: Math.ceil(leaseMs / 1000),
+          p_limit: limit,
+          p_max_attempts: maxAttempts,
+          p_trip: tripId ?? null,
+          p_expense: expenseId ?? null,
+        }),
+      ) as Claimed[] | null
+      return (rows ?? []).map((r) => ({
+        expenseId: r.id,
+        tripId: r.trip_id,
+        receiptPath: r.receipt_path,
+        attempts: r.scan_attempts,
+        lock: r.scan_lock,
+      }))
+    },
+    async getScanRow(id) {
+      const row = check(await db.from('expenses').select(EXP_COLS).eq('id', id).maybeSingle<ExpenseRow>())
+      return row ? { expense: toExpense(row), version: row.updated_at, lock: row.scan_lock } : null
+    },
+    async finishScan(id, lock, version, f, now) {
+      const rows = check(
+        await db
+          .from('expenses')
+          .update({
+            scan_status: f.status,
+            scan_error: f.error,
+            scan_next_at: f.nextAt?.toISOString() ?? null,
+            scan_lock: null,
+            scan_locked_until: null,
+            ...(f.result ? { scan_result: f.result } : {}),
+            ...(f.store !== undefined ? { store: f.store } : {}),
+            ...(f.date !== undefined ? { date: f.date } : {}),
+            ...(f.amount !== undefined ? { amount: f.amount } : {}),
+            ...(f.currency !== undefined ? { currency: f.currency } : {}),
+            ...(f.krwPerJpyE4 !== undefined ? { krw_per_jpy_e4: f.krwPerJpyE4 } : {}),
+            updated_at: now.toISOString(),
+          })
+          // 잠금이 그대로이고, 그사이 사람이 고치지 않았을 때만 (아니면 다시 읽어 반영)
+          .eq('id', id)
+          .eq('scan_lock', lock)
+          .eq('updated_at', version)
+          .select('id'),
+      )
+      return (rows ?? []).length === 1
+    },
+    async requeueScan(tripId, id, now) {
+      const rows = check(
+        await db
+          .from('expenses')
+          .update({
+            scan_status: 'pending',
+            scan_attempts: 0,
+            scan_next_at: now.toISOString(),
+            scan_error: null,
+            updated_at: now.toISOString(),
+          })
+          .eq('trip_id', tripId)
+          .eq('id', id)
+          .eq('scan_status', 'needs_review')
+          .not('receipt_path', 'is', null)
+          .select('id'),
+      )
+      return (rows ?? []).length === 1
     },
     async deleteExpense(tripId, id) {
       const row = check(
@@ -360,12 +470,14 @@ export function supabaseDeps(): Deps {
   cached = {
     repo: supabaseRepo(db),
     receipts: supabaseReceipts(db),
-    config: { adminPassword: cfg.adminPassword, sessionSecret: cfg.sessionSecret },
+    config: { adminPassword: cfg.adminPassword, sessionSecret: cfg.sessionSecret, cronSecret: cfg.cronSecret },
     newId: () => crypto.randomUUID(),
     newToken,
     now: () => new Date(),
     fetchRate: () => fetchJpyKrwRate(),
     scanner: cfg.geminiApiKey ? geminiScanner(new GoogleGenAI({ apiKey: cfg.geminiApiKey })) : null,
+    // Vercel에서는 응답 뒤에도 함수가 maxDuration까지 기다린다. 그 밖(로컬)에서는 아무 일도 안 하고 promise는 그대로 돈다
+    background: (p) => waitUntil(p.catch((err) => console.error('background task failed', err))),
   }
   return cached
 }

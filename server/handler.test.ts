@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest'
+import type { ReceiptScan } from '../src/lib/receipt'
 import type { Expense, Trip } from '../src/lib/types'
 import { LOCK_MS } from './auth'
 import { handle } from './handler'
-import { TEST_PASSWORD, memoryDeps } from './memory'
+import { TEST_CRON_SECRET, TEST_PASSWORD, memoryDeps } from './memory'
+import { LEASE_MS, MAX_ATTEMPTS, backoffMs } from './scanJobs'
 
 let env: ReturnType<typeof memoryDeps>
 
@@ -66,6 +68,7 @@ const expense = (trip: Trip, p: Partial<Expense> = {}): Expense => ({
   currency: 'JPY',
   participantIds: trip.members.map((m) => m.id),
   split: { kind: 'equal' },
+  scanStatus: 'none',
   createdAt: '',
   ...p,
 })
@@ -469,38 +472,6 @@ describe('영수증 사진', () => {
       expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).status).toBe(400)
     }
   })
-  it('인식: 이 방에 올린 사진만 읽고, 결과(성공·실패)를 그대로 돌려준다', async () => {
-    const { admin, trip, b } = await setup()
-    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
-    env.state.scanResult = { ok: false, reason: 'rate_limit' }
-    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: up.body.path })).body).toEqual({
-      ok: false,
-      reason: 'rate_limit',
-    })
-    expect(env.state.scanned).toEqual([JPEG.length])
-
-    // 다른 방 사진 경로 → 400, 다른 방 URL → 404, 없는 사진 → 404
-    const other = (await makeOtherTrip(admin)).trip
-    const otherUp = await admin.call('POST', `/api/trips/${other.id}/receipts`, JPEG, jpegHeaders)
-    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: otherUp.body.path })).status).toBe(400)
-    expect((await b.call('POST', `/api/trips/${other.id}/receipts/scan`, { path: otherUp.body.path })).status).toBe(404)
-    const missing = `${trip.id}/${crypto.randomUUID()}.jpg`
-    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: missing })).status).toBe(404)
-    expect(env.state.scanned).toHaveLength(1)
-  })
-  it('인식: GEMINI_API_KEY가 없으면 unavailable (직접 입력으로)', async () => {
-    const { trip, b } = await setup()
-    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
-    env.deps.scanner = null
-    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: up.body.path })).body).toEqual({
-      ok: false,
-      reason: 'unavailable',
-    })
-  })
-  it('인식: 세션 없으면 401', async () => {
-    const { trip } = await setup()
-    expect((await browser().call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: 'x' })).status).toBe(401)
-  })
   it('JPEG가 아니면 거부', async () => {
     const { trip, b } = await setup()
     expect((await b.call('POST', `/api/trips/${trip.id}/receipts`, new Uint8Array([1, 2, 3]), jpegHeaders)).status).toBe(415)
@@ -513,6 +484,195 @@ describe('영수증 사진', () => {
     await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
     await b.call('DELETE', `/api/trips/${trip.id}/expenses/${e.id}`)
     expect(env.files.has(up.body.path)).toBe(false)
+  })
+})
+
+describe('영수증 비동기 분석', () => {
+  const scan: ReceiptScan = {
+    store: '居酒屋 とりまる',
+    date: '2026-12-19',
+    currency: 'JPY',
+    items: [{ name: '生ビール', nameKo: '생맥주', quantity: 3, amount: 1650 }],
+    adjustments: [{ label: '外税', labelKo: '소비세', kind: 'tax', amount: 165 }],
+    total: 1815,
+  }
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b } = await join(tokens[0])
+    return { admin, trip, b }
+  }
+  /** 사진만 올리고 금액 없이 저장 (올리는 사람은 여기서 끝) */
+  async function photoOnly(trip: Trip, b: Browser, p: Partial<Expense> = {}) {
+    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
+    const e = expense(trip, { amount: null, store: '', receiptPath: up.body.path, ...p })
+    const r = await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    return { e, r }
+  }
+  const get = async (b: Browser, trip: Trip, id: string) =>
+    ((await b.call('GET', `/api/trips/${trip.id}/expenses`)).body as Expense[]).find((x) => x.id === id)!
+  const cron = (secret: string | null = TEST_CRON_SECRET) =>
+    browser().call('POST', '/api/internal/scan-due', {}, secret ? { 'x-cron-secret': secret } : {})
+
+  it('사진만 저장 → 즉시 분석 → 완료: 가게명·금액·통화·날짜 채움', async () => {
+    const { trip, b } = await setup()
+    env.state.scanQueue.push({ ok: true, scan })
+    const { e, r } = await photoOnly(trip, b)
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ amount: null, scanStatus: 'pending' })
+    expect(r.body.amountManual).toBeUndefined() // 내부 값은 응답에 없다
+    await env.flush()
+    expect(await get(b, trip, e.id)).toMatchObject({
+      amount: 1815,
+      currency: 'JPY',
+      store: '居酒屋 とりまる',
+      date: '2026-12-19',
+      krwPerJpyE4: 82016,
+      scanStatus: 'done',
+      scanResult: scan,
+    })
+  })
+
+  it('금액 없이는 사진이 있어야 저장된다, 정해진 금액은 지울 수 없다', async () => {
+    const { trip, b } = await setup()
+    const noPhoto = expense(trip, { amount: null })
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${noPhoto.id}`, noPhoto)).status).toBe(400)
+    const e = expense(trip)
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, { ...e, amount: null })).status).toBe(400)
+  })
+
+  it('사람이 넣은 금액은 덮어쓰지 않는다 (가게명은 비어 있으면 채움)', async () => {
+    const { trip, b } = await setup()
+    env.state.scanQueue.push({ ok: true, scan })
+    const { e } = await photoOnly(trip, b, { amount: 2000, currency: 'JPY', date: '2026-12-18' })
+    await env.flush()
+    expect(await get(b, trip, e.id)).toMatchObject({
+      amount: 2000,
+      date: '2026-12-18',
+      store: '居酒屋 とりまる',
+      scanStatus: 'done',
+    })
+  })
+
+  it('분석 중에 사람이 금액을 고치면 그 금액이 남는다 (버전이 바뀌어 다시 읽고 반영)', async () => {
+    const { trip, b } = await setup()
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    env.deps.scanner = async () => {
+      await gate
+      return { ok: true, scan }
+    }
+    const { e } = await photoOnly(trip, b)
+    const cur = await get(b, trip, e.id)
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, { ...cur, amount: 3000 })
+    release()
+    await env.flush()
+    expect(await get(b, trip, e.id)).toMatchObject({ amount: 3000, store: '居酒屋 とりまる', scanStatus: 'done' })
+  })
+
+  it('한도 초과(429)는 지수 백오프로 다시 시도하고, 최대 횟수면 확인 필요', async () => {
+    const { trip, b } = await setup()
+    env.state.scanResult = { ok: false, reason: 'rate_limit' }
+    const { e } = await photoOnly(trip, b)
+    await env.flush()
+    expect(await get(b, trip, e.id)).toMatchObject({ scanStatus: 'pending', scanError: 'rate_limit' })
+    expect(env.expenseRow(e.id)!.scanNextAt!.getTime() - env.deps.now().getTime()).toBe(backoffMs(1))
+
+    // 차례가 되기 전에는 cron이 가져가지 않는다
+    expect((await cron()).body).toEqual({ claimed: 0 })
+    for (let attempt = 2; attempt <= MAX_ATTEMPTS; attempt++) {
+      env.advance(backoffMs(attempt - 1))
+      expect((await cron()).body).toEqual({ claimed: 1 })
+      await env.flush()
+    }
+    expect(env.state.scanned).toHaveLength(MAX_ATTEMPTS)
+    expect(await get(b, trip, e.id)).toMatchObject({ scanStatus: 'needs_review', scanError: 'rate_limit', amount: null })
+    env.advance(60 * 60_000)
+    expect((await cron()).body).toEqual({ claimed: 0 })
+  })
+
+  it('읽지 못함은 2번까지만, 그다음 확인 필요 → 사람이 금액을 넣으면 완료', async () => {
+    const { trip, b } = await setup()
+    env.state.scanResult = { ok: false, reason: 'unreadable' }
+    const { e } = await photoOnly(trip, b)
+    await env.flush()
+    env.advance(backoffMs(1))
+    await cron()
+    await env.flush()
+    const cur = await get(b, trip, e.id)
+    expect(cur).toMatchObject({ scanStatus: 'needs_review', scanError: 'unreadable' })
+    const fixed = await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, { ...cur, amount: 1200 })
+    expect(fixed.body).toMatchObject({ amount: 1200, scanStatus: 'done' })
+  })
+
+  it('확인 필요에서 다시 인식: 같은 사진으로 바로 다시 분석 (분석 중이면 409)', async () => {
+    const { trip, b } = await setup()
+    env.state.scanResult = { ok: false, reason: 'unavailable' }
+    const { e } = await photoOnly(trip, b)
+    await env.flush()
+    expect((await get(b, trip, e.id)).scanStatus).toBe('needs_review')
+    env.state.scanResult = { ok: true, scan }
+    expect((await b.call('POST', `/api/trips/${trip.id}/expenses/${e.id}/rescan`)).status).toBe(202)
+    expect((await b.call('POST', `/api/trips/${trip.id}/expenses/${e.id}/rescan`)).status).toBe(409)
+    await env.flush()
+    expect(await get(b, trip, e.id)).toMatchObject({ scanStatus: 'done', amount: 1815 })
+  })
+
+  it('같은 지출을 동시에 두 번 분석하지 않고, 죽은 분석은 잠금이 풀린 뒤 다시 가져간다', async () => {
+    const { trip, b } = await setup()
+    env.deps.scanner = () => new Promise(() => {}) // 끝나지 않는 분석 (함수가 중간에 죽은 경우)
+    await photoOnly(trip, b)
+    expect((await cron()).body).toEqual({ claimed: 0 }) // 이미 분석 중
+    env.advance(LEASE_MS + 1)
+    expect((await cron()).body).toEqual({ claimed: 1 })
+  })
+
+  it('cron 엔드포인트: 비밀 헤더가 맞아야 하고, 한 번에 3건까지', async () => {
+    const { trip, b } = await setup()
+    env.deps.scanner = null
+    for (let i = 0; i < 5; i++) await photoOnly(trip, b)
+    env.deps.scanner = async () => ({ ok: true, scan })
+    expect((await cron(null)).status).toBe(401)
+    expect((await cron('x'.repeat(40))).status).toBe(401)
+    // 키가 없을 때 저장한 지출은 확인 필요 → cron 대상이 아니다
+    expect((await cron()).body).toEqual({ claimed: 0 })
+    for (const x of (await b.call('GET', `/api/trips/${trip.id}/expenses`)).body as Expense[])
+      await b.call('POST', `/api/trips/${trip.id}/expenses/${x.id}/rescan`)
+    await env.flush()
+    expect(((await b.call('GET', `/api/trips/${trip.id}/expenses`)).body as Expense[]).every((x) => x.scanStatus === 'done')).toBe(true)
+  })
+
+  it('CRON_SECRET이 없으면 내부 엔드포인트는 없는 경로', async () => {
+    env.deps.config.cronSecret = null
+    expect((await cron()).status).toBe(404)
+  })
+
+  it('앱을 열 때 깨우기: 그 방의 밀린 분석만 2건까지', async () => {
+    const { admin, trip, b } = await setup()
+    env.state.scanResult = { ok: false, reason: 'network' }
+    for (let i = 0; i < 3; i++) await photoOnly(trip, b)
+    await env.flush()
+    const other = await makeOtherTrip(admin)
+    const ob = (await join(other.tokens[0])).b
+    await photoOnly(other.trip, ob)
+    await env.flush()
+    env.advance(backoffMs(1))
+    expect((await b.call('POST', `/api/trips/${trip.id}/scans/kick`)).body).toEqual({ claimed: 2 })
+    expect((await b.call('POST', `/api/trips/${other.trip.id}/scans/kick`)).status).toBe(404) // 다른 방
+    expect((await browser().call('POST', `/api/trips/${trip.id}/scans/kick`)).status).toBe(401)
+  })
+
+  it('새 사진으로 바꾸면 다시 대기부터', async () => {
+    const { trip, b } = await setup()
+    env.state.scanQueue.push({ ok: true, scan })
+    const { e } = await photoOnly(trip, b)
+    await env.flush()
+    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
+    const cur = await get(b, trip, e.id)
+    const r = await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, { ...cur, receiptPath: up.body.path })
+    expect(r.body.scanStatus).toBe('pending')
+    expect(r.body.scanResult).toBeUndefined()
   })
 })
 

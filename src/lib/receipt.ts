@@ -55,6 +55,17 @@ export interface ScanDraft {
 
 const isInt = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n)
 
+/** 인식 결과의 지출 금액: 합계, 없으면 품목 + 조정 줄의 합. 정할 수 없으면 null */
+export function scanAmount(scan: ReceiptScan): number | null {
+  if (isInt(scan.total) && scan.total >= 0) return scan.total
+  const items = scan.items.filter((it) => isInt(it.amount) && it.amount >= 0)
+  if (!items.length) return null
+  const s =
+    items.reduce((a, it) => a + it.amount, 0) +
+    scan.adjustments.filter((a) => isInt(a.amount)).reduce((a, b) => a + b.amount, 0)
+  return s >= 0 ? s : null
+}
+
 /**
  * 인식 결과를 폼 초기값으로. 저장 전에 사람이 확인·수정한다.
  * 합계가 없으면 품목 + 조정 줄의 합을 쓴다. 품목 먹은 사람은 기본 전원.
@@ -70,14 +81,7 @@ export function scanToDraft(scan: ReceiptScan, memberIds: string[], newId: () =>
       amount: it.amount,
       memberIds: [...memberIds],
     }))
-  let amount: number | undefined
-  if (isInt(scan.total) && scan.total >= 0) amount = scan.total
-  else if (items.length) {
-    const s =
-      items.reduce((a, it) => a + it.amount, 0) +
-      scan.adjustments.filter((a) => isInt(a.amount)).reduce((a, b) => a + b.amount, 0)
-    if (s >= 0) amount = s
-  }
+  const amount = scanAmount(scan) ?? undefined
   return {
     store: scan.store?.trim() || undefined,
     date: scan.date && /^\d{4}-\d{2}-\d{2}$/.test(scan.date) ? scan.date : undefined,

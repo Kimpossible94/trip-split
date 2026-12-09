@@ -1,4 +1,5 @@
 import { parseRate } from '../src/lib/money.js'
+import type { Deps } from './ports.js'
 
 export interface FetchedRate {
   krwPerJpyE4: number
@@ -23,4 +24,15 @@ export async function fetchJpyKrwRate(fetchImpl: typeof fetch = fetch): Promise<
   } catch {
     return null
   }
+}
+
+/** 지금 쓸 환율: 환율 API → 이 방의 마지막 환율 → 없음(직접 입력) */
+export async function currentRate(
+  deps: Pick<Deps, 'fetchRate' | 'repo'>,
+  tripId: string,
+): Promise<{ krwPerJpyE4: number | null; source: 'api' | 'last' | null; date: string | null }> {
+  const fetched = await deps.fetchRate()
+  if (fetched) return { krwPerJpyE4: fetched.krwPerJpyE4, source: 'api', date: fetched.date }
+  const last = await deps.repo.lastRate(tripId)
+  return last ? { krwPerJpyE4: last, source: 'last', date: null } : { krwPerJpyE4: null, source: null, date: null }
 }

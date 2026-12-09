@@ -1,6 +1,5 @@
-import type { ScanResult } from '../src/lib/receipt.js'
 import { expenseShares } from '../src/lib/split.js'
-import type { Expense, Trip } from '../src/lib/types.js'
+import { isCounted, type Expense, type Trip } from '../src/lib/types.js'
 import {
   ADMIN_COOKIE,
   ADMIN_SESSION_MS,
@@ -10,6 +9,7 @@ import {
   MEMBER_SESSION_MS,
   lockState,
   parseCookies,
+  cronSecretMatches,
   passwordMatches,
   setCookie,
   sha256hex,
@@ -17,7 +17,9 @@ import {
   verifySession,
   type SessionKind,
 } from './auth.js'
-import type { Deps, SessionRecord, StoredExpense } from './ports.js'
+import type { Deps, ScanWrite, SessionRecord, StoredExpense } from './ports.js'
+import { currentRate } from './rate.js'
+import { CRON_BATCH, KICK_BATCH, claimAndRunInBackground } from './scanJobs.js'
 import {
   UUID_RE,
   checkAgainstTrip,
@@ -25,9 +27,7 @@ import {
   loginSchema,
   memberNameSchema,
   newTripSchema,
-  receiptPathOk,
   redeemSchema,
-  scanSchema,
 } from './validate.js'
 
 export const SIGNED_URL_TTL_SEC = 60 * 60
@@ -101,6 +101,15 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
   // ---- 세션 없이 부를 수 있는 것: 로그인, 초대 사용, 세션 확인
   if (path === 'admin/login' && m === 'POST') return adminLogin(req, deps, res)
   if (path === 'invites/redeem' && m === 'POST') return redeemInvite(req, deps, res)
+  // pg_cron이 부르는 내부 엔드포인트: 세션 대신 공유 비밀 헤더로 확인. 비밀이 설정돼 있지 않으면 없는 경로처럼
+  if (path === 'internal/scan-due') {
+    const secret = deps.config.cronSecret
+    if (!secret) return res.fail(404, NOT_FOUND)
+    if (!cronSecretMatches(req.headers.get('x-cron-secret'), secret)) return res.fail(401, 'unauthorized')
+    if (m !== 'POST') return res.fail(405, 'method not allowed')
+    // 잠가 가져오고 바로 응답한다 (pg_net은 응답을 오래 기다리지 않는다). 분석은 응답 뒤에
+    return res.json({ claimed: await claimAndRunInBackground(deps, { limit: CRON_BATCH }) }, 202)
+  }
 
   const auth = await authenticate(req, deps)
 
@@ -160,6 +169,12 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     return res.json(await currentRate(deps, tripId))
   }
 
+  // ---- POST /api/trips/:tripId/scans/kick : 앱을 열 때 이 방의 밀린 분석 1~2건을 깨운다
+  if (seg[2] === 'scans' && seg[3] === 'kick' && seg.length === 4) {
+    if (m !== 'POST') return res.fail(405, 'method not allowed')
+    return res.json({ claimed: await claimAndRunInBackground(deps, { limit: KICK_BATCH, tripId }) }, 202)
+  }
+
   // ---- 멤버·초대 (관리자)
   if (seg[2] === 'members') {
     const deny = adminOnly()
@@ -200,6 +215,19 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     return res.json(await withSignedUrls(deps, tripId, await deps.repo.listExpenses(tripId)))
   }
 
+  // ---- POST /api/trips/:tripId/expenses/:eid/rescan : 확인 필요 → 같은 사진으로 다시 분석
+  if (seg[2] === 'expenses' && seg[4] === 'rescan' && seg.length === 5) {
+    if (m !== 'POST') return res.fail(405, 'method not allowed')
+    const expenseId = seg[3].toLowerCase()
+    if (!UUID_RE.test(expenseId)) return res.fail(404, NOT_FOUND)
+    if (!(await deps.repo.requeueScan(tripId, expenseId, deps.now()))) {
+      const e = await deps.repo.getExpense(tripId, expenseId)
+      return e ? res.fail(409, '이미 분석 중이거나 다시 분석할 수 없는 지출이에요') : res.fail(404, NOT_FOUND)
+    }
+    await claimAndRunInBackground(deps, { limit: 1, tripId, expenseId })
+    return res.json(null, 202)
+  }
+
   if (seg[2] === 'expenses' && seg.length === 4) {
     const expenseId = seg[3].toLowerCase()
     if (!UUID_RE.test(expenseId)) return res.fail(404, NOT_FOUND)
@@ -211,18 +239,6 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
       return res.json(null, 204)
     }
     return res.fail(405, 'method not allowed')
-  }
-
-  // ---- POST /api/trips/:tripId/receipts/scan {path} : 올린 사진을 Gemini로 읽는다
-  if (seg[2] === 'receipts' && seg[3] === 'scan' && seg.length === 4) {
-    if (m !== 'POST') return res.fail(405, 'method not allowed')
-    const p = scanSchema.safeParse(await readJson(req))
-    if (!p.success || !receiptPathOk(tripId, p.data.path)) return res.fail(400, '영수증 경로가 올바르지 않아요')
-    if (!deps.scanner) return res.json({ ok: false, reason: 'unavailable' } satisfies ScanResult)
-    const jpeg = await deps.receipts.download(p.data.path)
-    if (!jpeg) return res.fail(404, NOT_FOUND)
-    // 인식 실패는 에러가 아니라 "직접 입력"으로 넘어가는 정상 응답 (200 + ok:false)
-    return res.json(await deps.scanner(jpeg))
   }
 
   // ---- POST /api/trips/:tripId/receipts (본문: JPEG 바이트)
@@ -293,16 +309,6 @@ async function issueInvite(deps: Deps, memberId: string) {
   return { token, expiresAt: expiresAt.toISOString() }
 }
 
-async function currentRate(
-  deps: Deps,
-  tripId: string,
-): Promise<{ krwPerJpyE4: number | null; source: 'api' | 'last' | null; date: string | null }> {
-  const fetched = await deps.fetchRate()
-  if (fetched) return { krwPerJpyE4: fetched.krwPerJpyE4, source: 'api', date: fetched.date }
-  const last = await deps.repo.lastRate(tripId)
-  return last ? { krwPerJpyE4: last, source: 'last', date: null } : { krwPerJpyE4: null, source: null, date: null }
-}
-
 function expenseMentions(e: StoredExpense, memberId: string): boolean {
   if (e.payerId === memberId || e.participantIds.includes(memberId)) return true
   return e.split.kind === 'items' && e.split.items.some((it) => it.memberIds.includes(memberId))
@@ -319,11 +325,36 @@ async function putExpense(req: Request, deps: Deps, res: Res, trip: Trip, expens
   const bad = checkAgainstTrip(trip, input)
   if (bad) return res.fail(400, bad)
 
-  // 엔화 지출의 환율: 화면에서 보낸 값(수정했을 수 있음) → 환율 API → 이 방의 마지막 환율 → 직접 입력 요구
+  const before = await deps.repo.getExpense(trip.id, expenseId)
+  // 금액은 비워 둘 수 있는 건 아직 금액이 없을 때뿐이다 (정해진 금액을 지우지 못하게)
+  if (input.amount === null && before && before.amount !== null) return res.fail(400, '금액을 입력해 주세요')
+
+  // 엔화 지출의 환율: 화면에서 보낸 값(수정했을 수 있음) → 환율 API → 이 방의 마지막 환율 → 직접 입력 요구.
+  // 금액이 아직 없으면(사진만) 환율이 없어도 저장하고, 분석이 끝날 때 다시 구한다
   let krwPerJpyE4: number | undefined
   if (input.currency === 'JPY') {
     krwPerJpyE4 = input.krwPerJpyE4 ?? (await currentRate(deps, trip.id)).krwPerJpyE4 ?? undefined
-    if (!krwPerJpyE4) return res.fail(400, '환율을 가져오지 못했어요. 환율을 직접 입력해 주세요', { needRate: true })
+    if (!krwPerJpyE4 && input.amount !== null)
+      return res.fail(400, '환율을 가져오지 못했어요. 환율을 직접 입력해 주세요', { needRate: true })
+  }
+
+  // 사람이 넣은 금액인지: 새로 넣었거나 바꿨으면 true, 그대로면 이전 값 유지
+  const amountManual =
+    input.amount === null ? false : before && input.amount === before.amount ? before.amountManual : true
+
+  // 분석 상태: 새 사진이면 다시 대기, 확인 필요인데 금액을 넣었으면 완료, 그 밖에는 건드리지 않는다
+  const newPhoto = !!input.receiptPath && input.receiptPath !== before?.receiptPath
+  let scan: ScanWrite | undefined
+  if (newPhoto) {
+    scan = deps.scanner
+      ? { kind: 'reset', status: 'pending', nextAt: deps.now(), error: null }
+      : input.amount === null
+        ? { kind: 'reset', status: 'needs_review', nextAt: null, error: 'unavailable' }
+        : { kind: 'reset', status: 'none', nextAt: null, error: null }
+  } else if (!before) {
+    scan = { kind: 'reset', status: 'none', nextAt: null, error: null }
+  } else if (before.scanStatus === 'needs_review' && input.amount !== null) {
+    scan = { kind: 'resolve' }
   }
 
   const e: StoredExpense = {
@@ -337,18 +368,22 @@ async function putExpense(req: Request, deps: Deps, res: Res, trip: Trip, expens
     participantIds: input.participantIds,
     split: input.split,
     receiptPath: input.receiptPath,
+    amountManual,
+    // 저장소가 관리하는 값 (scan을 주지 않으면 쓰지 않는다)
+    scanStatus: before?.scanStatus ?? 'none',
     createdAt: deps.now().toISOString(),
   }
-  try {
-    expenseShares(e, trip.members.map((x) => x.id))
-  } catch {
-    return res.fail(400, '나누는 방식이 올바르지 않아요')
+  if (isCounted(e)) {
+    try {
+      expenseShares(e, trip.members.map((x) => x.id))
+    } catch {
+      return res.fail(400, '나누는 방식이 올바르지 않아요')
+    }
   }
 
-  const before = await deps.repo.getExpense(trip.id, expenseId)
-  let saved = await deps.repo.updateExpense(trip.id, e)
+  let saved = await deps.repo.updateExpense(trip.id, e, scan)
   if (!saved) {
-    const r = await deps.repo.insertExpense(trip.id, e)
+    const r = await deps.repo.insertExpense(trip.id, e, scan)
     // 다른 방의 지출 ID를 쓰려는 경우: 존재 여부를 드러내지 않고 404
     if (r === 'conflict') return res.fail(404, NOT_FOUND)
     saved = r
@@ -356,6 +391,8 @@ async function putExpense(req: Request, deps: Deps, res: Res, trip: Trip, expens
   if (before?.receiptPath && before.receiptPath !== saved.receiptPath) {
     await deps.receipts.remove([before.receiptPath]).catch((err) => console.error(err))
   }
+  // 새 사진이면 응답 뒤에 바로 한 번 분석한다 (실패하면 대기열에 남아 cron이 다시 시도)
+  if (saved.scanStatus === 'pending') await claimAndRunInBackground(deps, { limit: 1, tripId: trip.id, expenseId })
   const [out] = await withSignedUrls(deps, trip.id, [saved])
   return res.json(out)
 }
@@ -364,5 +401,11 @@ async function withSignedUrls(deps: Deps, tripId: string, list: StoredExpense[])
   // 방어적으로: 이 방 폴더의 사진만 서명한다
   const paths = list.map((e) => e.receiptPath).filter((p): p is string => !!p && p.startsWith(`${tripId}/`))
   const urls = paths.length ? await deps.receipts.signedUrls(paths, SIGNED_URL_TTL_SEC) : {}
-  return list.map((e) => (e.receiptPath && urls[e.receiptPath] ? { ...e, receiptUrl: urls[e.receiptPath] } : { ...e }))
+  return list.map((stored) => {
+    // amountManual은 내부 값이라 응답에서 뺀다
+    const e: Partial<StoredExpense> = { ...stored }
+    delete e.amountManual
+    const out = e as Expense
+    return out.receiptPath && urls[out.receiptPath] ? { ...out, receiptUrl: urls[out.receiptPath] } : out
+  })
 }

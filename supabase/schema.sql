@@ -65,8 +65,8 @@ create table if not exists public.expenses (
   payer_id uuid not null references public.members (id) on delete restrict,
   store text not null default '',
   date date not null,
-  -- 정수 엔 또는 정수 원
-  amount integer not null check (amount >= 0),
+  -- 정수 엔 또는 정수 원. 사진만 올리고 분석 전이면 null (정산에서 제외)
+  amount integer check (amount >= 0),
   currency text not null check (currency in ('JPY', 'KRW')),
   -- 이 지출의 환율: 1엔 = ?원 의 10^4 배 정수 (8.2016원 → 82016). 엔화 지출에는 필수
   krw_per_jpy_e4 integer check (krw_per_jpy_e4 > 0),
@@ -76,10 +76,11 @@ create table if not exists public.expenses (
   -- receipts 버킷 안의 경로: <trip_id>/<uuid>.jpg
   receipt_path text,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  check (currency = 'KRW' or krw_per_jpy_e4 is not null)
+  updated_at timestamptz not null default now()
 );
 create index if not exists expenses_trip_idx on public.expenses (trip_id, date, created_at);
+
+-- 영수증 비동기 분석 컬럼·제약·잠금 함수는 migrations/004_async_scan.sql (새 DB도 schema.sql 다음에 migrations를 순서대로 실행)
 
 alter table public.trips enable row level security;
 alter table public.members enable row level security;

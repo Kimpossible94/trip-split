@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { scanToDraft, type ReceiptScan } from './receipt'
+import { scanAmount, scanToDraft, type ReceiptScan } from './receipt'
 
 let n = 0
 const id = () => `i${n++}`
@@ -43,5 +43,20 @@ describe('scanToDraft', () => {
   it('빈 결과', () => {
     const d = scanToDraft({ store: null, date: null, currency: null, items: [], adjustments: [], total: null }, ['a'], id)
     expect(d).toEqual({ store: undefined, date: undefined, currency: undefined, amount: undefined, items: [] })
+  })
+})
+
+describe('scanAmount', () => {
+  const base = { store: null, date: null, currency: 'JPY' as const, items: [], adjustments: [], total: null }
+  it('합계가 있으면 합계', () => {
+    expect(scanAmount({ ...base, total: 861 })).toBe(861)
+  })
+  it('합계가 없으면 품목 + 조정 줄', () => {
+    const items = [{ name: 'a', nameKo: null, quantity: 1, amount: 1000 }]
+    const adjustments = [{ label: '値引', labelKo: null, kind: 'discount' as const, amount: -100 }]
+    expect(scanAmount({ ...base, items, adjustments })).toBe(900)
+  })
+  it('정할 수 없으면 null', () => {
+    expect(scanAmount(base)).toBeNull()
   })
 })

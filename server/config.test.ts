@@ -18,7 +18,12 @@ describe('readServerConfig', () => {
       adminPassword: 'pw',
       sessionSecret: 'x'.repeat(32),
       geminiApiKey: null,
+      cronSecret: null,
     })
+  })
+  it('CRON_SECRET은 선택, 넣으면 32자 이상', () => {
+    expect(readServerConfig({ ...base, CRON_SECRET: 'c'.repeat(32) }).cronSecret).toBe('c'.repeat(32))
+    expect(() => readServerConfig({ ...base, CRON_SECRET: 'short' })).toThrow('CRON_SECRET')
   })
   it('GEMINI_API_KEY는 선택 (없으면 인식만 꺼짐)', () => {
     expect(readServerConfig({ ...base, GEMINI_API_KEY: ' k ' }).geminiApiKey).toBe('k')

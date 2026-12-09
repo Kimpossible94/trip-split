@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ReceiptScan } from '../src/lib/receipt'
+import { LEASE_MS } from './scanJobs'
 import { FALLBACK, PRIMARY, SCAN_PROMPT, geminiScanner, receiptJsonSchema, type GeminiLike } from './scan'
 
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
@@ -81,9 +82,8 @@ describe('geminiScanner', () => {
     expect(limited.calls).toHaveLength(1)
   })
 
-  it('최악의 대기 시간(기본 + 폴백 타임아웃)은 20초 안팎', () => {
-    expect(PRIMARY.timeoutMs + FALLBACK.timeoutMs).toBeLessThanOrEqual(21_000)
-    expect(FALLBACK.timeoutMs).toBe(15_000)
+  it('기본 + 폴백 타임아웃은 분석 잠금과 함수 최대 시간(60초)보다 짧다', () => {
+    expect(PRIMARY.timeoutMs + FALLBACK.timeoutMs).toBeLessThan(Math.min(LEASE_MS, 60_000))
   })
 
   it('프롬프트: 결제·거래 구분 줄(売上 등)은 품목에서 뺀다', () => {

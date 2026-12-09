@@ -1,8 +1,8 @@
 // 테스트용 메모리 구현. Supabase 구현과 같은 규칙(지출·멤버 접근은 tripId 범위)을 따른다.
-import type { ScanResult } from '../src/lib/receipt.js'
+import type { ReceiptScan, ScanResult } from '../src/lib/receipt.js'
 import type { Member } from '../src/lib/types.js'
 import { inviteStatus, type SessionKind } from './auth.js'
-import type { Deps, ReceiptStore, Repo, StoredExpense } from './ports.js'
+import type { Deps, ReceiptStore, Repo, ScanError, ScanWrite, StoredExpense } from './ports.js'
 
 interface MemberRow extends Member {
   tripId: string
@@ -22,10 +22,18 @@ interface SessionRow {
   expiresAt: Date
   revokedAt: Date | null
 }
-type ExpenseRow = StoredExpense & { tripId: string; updatedAt: number }
+type ExpenseRow = StoredExpense & {
+  tripId: string
+  updatedAt: number
+  scanAttempts: number
+  scanNextAt: Date | null
+  scanLock: string | null
+  scanLockedUntil: Date | null
+}
 
 export const TEST_SECRET = 'test-secret-test-secret-test-secret-1234'
 export const TEST_PASSWORD = 'correct horse battery staple'
+export const TEST_CRON_SECRET = 'cron-secret-cron-secret-cron-secret-123'
 
 export function memoryDeps() {
   const trips = new Map<string, { id: string; name: string; createdAt: number }>()
@@ -39,16 +47,47 @@ export function memoryDeps() {
   let clock = new Date('2026-12-18T00:00:00.000Z').getTime()
   const state = {
     rate: { krwPerJpyE4: 82016, date: '2026-12-09' } as { krwPerJpyE4: number; date: string } | null,
+    /** 인식 결과: 앞에서부터 하나씩 쓰고, 다 쓰면 scanResult */
+    scanQueue: [] as ScanResult[],
     scanResult: { ok: false, reason: 'unreadable' } as ScanResult,
     scanned: [] as number[],
   }
+  /** 응답 뒤에 돌린 작업 (waitUntil 대신). flush()로 기다린다 */
+  const background: Promise<unknown>[] = []
 
   const clone = <T>(v: T): T => structuredClone(v)
   const strip = (e: ExpenseRow): StoredExpense => {
     const out: Partial<ExpenseRow> = clone(e)
-    delete out.tripId
-    delete out.updatedAt
+    for (const k of ['tripId', 'updatedAt', 'scanAttempts', 'scanNextAt', 'scanLock', 'scanLockedUntil'] as const) delete out[k]
+    if (!out.scanError) delete out.scanError
+    if (!out.scanResult) delete out.scanResult
     return out as StoredExpense
+  }
+  /** 저장할 때 분석 컬럼: scan이 없으면 이전 값 그대로 */
+  const applyScanWrite = (
+    cur: ExpenseRow | undefined,
+    scan: ScanWrite | undefined,
+  ): Pick<ExpenseRow, 'scanStatus' | 'scanError' | 'scanResult' | 'scanAttempts' | 'scanNextAt' | 'scanLock' | 'scanLockedUntil'> => {
+    const keep = {
+      scanStatus: cur?.scanStatus ?? 'none',
+      scanError: cur?.scanError,
+      scanResult: cur?.scanResult,
+      scanAttempts: cur?.scanAttempts ?? 0,
+      scanNextAt: cur?.scanNextAt ?? null,
+      scanLock: cur?.scanLock ?? null,
+      scanLockedUntil: cur?.scanLockedUntil ?? null,
+    }
+    if (!scan) return keep
+    if (scan.kind === 'resolve') return { ...keep, scanStatus: 'done', scanError: undefined }
+    return {
+      scanStatus: scan.status,
+      scanError: scan.error ?? undefined,
+      scanResult: undefined,
+      scanAttempts: 0,
+      scanNextAt: scan.nextAt,
+      scanLock: null,
+      scanLockedUntil: null,
+    }
   }
   const tripMembers = (tripId: string) =>
     [...members.values()].filter((m) => m.tripId === tripId).sort((a, b) => a.position - b.position)
@@ -154,17 +193,79 @@ export function memoryDeps() {
       const e = expenses.get(id)
       return e && e.tripId === tripId ? strip(e) : null
     },
-    async updateExpense(tripId, e) {
+    async updateExpense(tripId, e, scan) {
       const cur = expenses.get(e.id)
       if (!cur || cur.tripId !== tripId) return null
-      const next: ExpenseRow = { ...clone(e), createdAt: cur.createdAt, tripId, updatedAt: ++seq }
+      const next: ExpenseRow = {
+        ...clone(e),
+        ...applyScanWrite(cur, scan),
+        createdAt: cur.createdAt,
+        tripId,
+        updatedAt: ++seq,
+      }
       expenses.set(e.id, next)
       return strip(next)
     },
-    async insertExpense(tripId, e) {
+    async insertExpense(tripId, e, scan) {
       if (expenses.has(e.id)) return 'conflict'
-      expenses.set(e.id, { ...clone(e), tripId, updatedAt: ++seq })
+      expenses.set(e.id, { ...clone(e), ...applyScanWrite(undefined, scan), tripId, updatedAt: ++seq })
       return strip(expenses.get(e.id)!)
+    },
+
+    async claimScans({ now, leaseMs, limit, maxAttempts, tripId, expenseId }) {
+      const t = now.getTime()
+      // 잠금이 만료됐는데 시도를 다 쓴 것은 확인 필요로
+      for (const e of expenses.values())
+        if (e.scanStatus === 'scanning' && e.scanLockedUntil!.getTime() < t && e.scanAttempts >= maxAttempts) {
+          Object.assign(e, { scanStatus: 'needs_review', scanError: 'network', scanLock: null, scanLockedUntil: null })
+        }
+      const due = [...expenses.values()]
+        .filter(
+          (e) =>
+            e.receiptPath &&
+            ((e.scanStatus === 'pending' && e.scanNextAt!.getTime() <= t) ||
+              (e.scanStatus === 'scanning' && e.scanLockedUntil!.getTime() < t)) &&
+            (!tripId || e.tripId === tripId) &&
+            (!expenseId || e.id === expenseId),
+        )
+        .sort((a, b) => (a.scanNextAt?.getTime() ?? 0) - (b.scanNextAt?.getTime() ?? 0))
+        .slice(0, limit)
+      return due.map((e) => {
+        e.scanStatus = 'scanning'
+        e.scanAttempts += 1
+        e.scanLock = `lock-${++seq}`
+        e.scanLockedUntil = new Date(t + leaseMs)
+        return { expenseId: e.id, tripId: e.tripId, receiptPath: e.receiptPath!, attempts: e.scanAttempts, lock: e.scanLock }
+      })
+    },
+    async getScanRow(id) {
+      const e = expenses.get(id)
+      return e ? { expense: strip(e), version: String(e.updatedAt), lock: e.scanLock } : null
+    },
+    async finishScan(id, lock, version, f) {
+      const e = expenses.get(id)
+      if (!e || e.scanLock !== lock || String(e.updatedAt) !== version) return false
+      Object.assign(e, {
+        scanStatus: f.status,
+        scanError: (f.error ?? undefined) as ScanError | undefined,
+        scanNextAt: f.nextAt,
+        scanLock: null,
+        scanLockedUntil: null,
+        ...(f.result ? { scanResult: clone(f.result) as ReceiptScan } : {}),
+        ...(f.store !== undefined ? { store: f.store } : {}),
+        ...(f.date !== undefined ? { date: f.date } : {}),
+        ...(f.amount !== undefined ? { amount: f.amount } : {}),
+        ...(f.currency !== undefined ? { currency: f.currency } : {}),
+        ...(f.krwPerJpyE4 !== undefined ? { krwPerJpyE4: f.krwPerJpyE4 } : {}),
+        updatedAt: ++seq,
+      })
+      return true
+    },
+    async requeueScan(tripId, id, now) {
+      const e = expenses.get(id)
+      if (!e || e.tripId !== tripId || e.scanStatus !== 'needs_review' || !e.receiptPath) return false
+      Object.assign(e, { scanStatus: 'pending', scanAttempts: 0, scanNextAt: now, scanError: undefined, updatedAt: ++seq })
+      return true
     },
     async deleteExpense(tripId, id) {
       const e = expenses.get(id)
@@ -193,14 +294,17 @@ export function memoryDeps() {
   const deps: Deps = {
     repo,
     receipts,
-    config: { adminPassword: TEST_PASSWORD, sessionSecret: TEST_SECRET },
+    config: { adminPassword: TEST_PASSWORD, sessionSecret: TEST_SECRET, cronSecret: TEST_CRON_SECRET },
     newId: () => `00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`,
     newToken: () => `tok${String(++tokenSeq).padStart(40, '0')}`,
     now: () => new Date(clock),
     fetchRate: async () => state.rate,
     scanner: async (jpeg) => {
       state.scanned.push(jpeg.length)
-      return state.scanResult
+      return state.scanQueue.shift() ?? state.scanResult
+    },
+    background: (p) => {
+      background.push(p)
     },
   }
   return {
@@ -211,5 +315,11 @@ export function memoryDeps() {
     advance(ms: number) {
       clock += ms
     },
+    /** 응답 뒤 작업(분석)이 끝날 때까지 기다린다 */
+    async flush() {
+      while (background.length) await Promise.all(background.splice(0))
+    },
+    /** 테스트에서 내부 상태 확인용 */
+    expenseRow: (id: string) => expenses.get(id),
   }
 }

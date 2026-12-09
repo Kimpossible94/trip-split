@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { expenseShares, splitByItems } from './split'
-import type { Expense, ExpenseItem } from './types'
+import type { CountedExpense, ExpenseItem } from './types'
 
 const order = ['a', 'b', 'c', 'd']
 const sum = (o: Record<string, number>) => Object.values(o).reduce((x, y) => x + y, 0)
@@ -74,7 +74,7 @@ describe('splitByItems (품목별)', () => {
 })
 
 describe('expenseShares', () => {
-  const base: Expense = {
+  const base: CountedExpense = {
     id: 'e1',
     payerId: 'a',
     store: '편의점',
@@ -83,13 +83,14 @@ describe('expenseShares', () => {
     currency: 'JPY',
     participantIds: ['d', 'b', 'a'],
     split: { kind: 'equal' },
+    scanStatus: 'none',
     createdAt: '',
   }
   it('N빵: 참여자를 멤버 순서로 정렬해 나머지 배분', () => {
     expect(expenseShares(base, order)).toEqual({ a: 334, b: 333, d: 333 })
   })
   it('품목별 모드', () => {
-    const e: Expense = { ...base, amount: 1100, split: { kind: 'items', items: [item('A', 1000, ['b'])] } }
+    const e: CountedExpense = { ...base, amount: 1100, split: { kind: 'items', items: [item('A', 1000, ['b'])] } }
     expect(expenseShares(e, order)).toEqual({ b: 1100 })
   })
   it('모르는 멤버는 거부', () => {

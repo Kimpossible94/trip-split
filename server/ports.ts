@@ -1,9 +1,54 @@
-import type { Expense, Member, Trip } from '../src/lib/types.js'
+import type { ReceiptScan, ScanFailReason } from '../src/lib/receipt.js'
+import type { Expense, Member, ScanStatus, Trip } from '../src/lib/types.js'
 import type { SessionKind } from './auth.js'
 import type { Scanner } from './scan.js'
 
-/** 저장되는 지출 (서명 URL 없음) */
-export type StoredExpense = Omit<Expense, 'receiptUrl'>
+/** 저장되는 지출 (서명 URL 없음). amountManual은 응답에 넣지 않는다 */
+export type StoredExpense = Omit<Expense, 'receiptUrl'> & {
+  /** 사람이 넣은 금액이면 true → 분석 결과로 금액·통화·날짜를 덮어쓰지 않는다 */
+  amountManual: boolean
+}
+
+/**
+ * 지출 저장 시 분석 상태를 바꿀 때만 준다 (없으면 분석 컬럼은 건드리지 않는다: 분석과 동시에 저장해도 서로 덮어쓰지 않게).
+ * reset: 새 사진 → 시도 횟수·결과 초기화
+ */
+export type ScanWrite =
+  | { kind: 'reset'; status: 'pending' | 'none' | 'needs_review'; nextAt: Date | null; error: ScanFailReason | null }
+  | { kind: 'resolve' } // 확인 필요 → 사람이 금액을 넣어 완료
+
+export type ScanError = ScanFailReason | 'need_rate'
+
+/** 분석할 차례가 된 지출 (claim으로 잠근 것) */
+export interface ScanJob {
+  expenseId: string
+  tripId: string
+  receiptPath: string
+  /** 이번 시도를 포함한 시도 횟수 */
+  attempts: number
+  /** 이 잠금의 토큰. 결과를 쓸 때 같아야 한다 */
+  lock: string
+}
+
+/** 분석 결과를 쓸 때 기준이 되는 현재 값 + 버전 (그사이 사람이 고쳤으면 버전이 달라진다) */
+export interface ScanRow {
+  expense: StoredExpense
+  version: string
+  lock: string | null
+}
+
+export interface ScanFinish {
+  status: Extract<ScanStatus, 'done' | 'pending' | 'needs_review'>
+  error: ScanError | null
+  nextAt: Date | null
+  result?: ReceiptScan
+  /** 채울 값 (done일 때) */
+  store?: string
+  date?: string
+  amount?: number | null
+  currency?: Expense['currency']
+  krwPerJpyE4?: number
+}
 
 export interface TripSummary {
   id: string
@@ -67,9 +112,28 @@ export interface Repo {
   listExpenses(tripId: string): Promise<StoredExpense[]>
   getExpense(tripId: string, expenseId: string): Promise<StoredExpense | null>
   /** 이 방의 지출이 있으면 고치고 반환, 없으면 null */
-  updateExpense(tripId: string, e: StoredExpense): Promise<StoredExpense | null>
+  updateExpense(tripId: string, e: StoredExpense, scan?: ScanWrite): Promise<StoredExpense | null>
   /** 새로 만든다. 같은 id가 (다른 방에라도) 이미 있으면 'conflict' */
-  insertExpense(tripId: string, e: StoredExpense): Promise<StoredExpense | 'conflict'>
+  insertExpense(tripId: string, e: StoredExpense, scan?: ScanWrite): Promise<StoredExpense | 'conflict'>
+
+  /**
+   * 분석할 지출을 잠그고 가져온다 (동시에 불러도 같은 지출을 두 번 주지 않는다).
+   * 대상: 대기 중이고 차례가 된 것, 또는 분석 중인데 잠금이 만료된 것(중간에 죽은 경우). 시도 횟수 +1.
+   * 잠금이 만료됐는데 이미 maxAttempts번 시도했으면 확인 필요로 넘긴다.
+   */
+  claimScans(opts: {
+    now: Date
+    leaseMs: number
+    limit: number
+    maxAttempts: number
+    tripId?: string
+    expenseId?: string
+  }): Promise<ScanJob[]>
+  getScanRow(expenseId: string): Promise<ScanRow | null>
+  /** 잠금 토큰과 버전이 그대로일 때만 쓴다. 썼으면 true */
+  finishScan(expenseId: string, lock: string, version: string, f: ScanFinish, now: Date): Promise<boolean>
+  /** 확인 필요 → 대기로 (수동 다시 인식). 바꿨으면 true */
+  requeueScan(tripId: string, expenseId: string, now: Date): Promise<boolean>
   /** 지운 지출을 반환, 이 방에 없으면 null */
   deleteExpense(tripId: string, expenseId: string): Promise<StoredExpense | null>
 }
@@ -86,6 +150,8 @@ export interface ReceiptStore {
 export interface Config {
   adminPassword: string
   sessionSecret: string
+  /** pg_cron이 부르는 내부 분석 엔드포인트의 공유 비밀. 없으면 그 엔드포인트는 꺼진다 */
+  cronSecret: string | null
 }
 
 export interface Deps {
@@ -97,6 +163,8 @@ export interface Deps {
   now: () => Date
   /** 영수증 인식. GEMINI_API_KEY가 없으면 null */
   scanner: Scanner | null
+  /** 응답을 보낸 뒤에도 끝까지 실행 (Vercel waitUntil). 테스트에서는 모아 두고 기다린다 */
+  background: (p: Promise<unknown>) => void
   /** 환율 API (실패하면 null) */
   fetchRate: () => Promise<{ krwPerJpyE4: number; date: string } | null>
 }
