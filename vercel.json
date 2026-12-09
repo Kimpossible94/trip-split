@@ -4,7 +4,6 @@
   "rewrites": [
     { "source": "/api/:path+", "destination": "/api?__path=:path+" },
     { "source": "/t/:path*", "destination": "/index.html" },
-    { "source": "/admin/:path*", "destination": "/index.html" },
     { "source": "/join", "destination": "/index.html" }
   ]
 }

@@ -46,6 +46,9 @@ export interface TripSummary {
 
 export interface MemberStatus extends Member {
   isAdmin: boolean
+  /** none: 링크 없음 (관리자 본인) */
+  inviteState: 'pending' | 'used' | 'expired' | 'none'
+  /** 대기 중일 때만 */
   inviteExpiresAt: string | null
   activeSessions: number
 }

@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import { Link, Navigate, useNavigate } from 'react-router-dom'
-import { api, tokenFromInput } from '../api'
+import { Navigate, useNavigate } from 'react-router-dom'
+import { api, tokenFromInput, type ApiError } from '../api'
 import { Button, Card, Field, Loading, Page, TopBar, inputCls } from '../components/ui'
 import { useLoad, useSession } from '../hooks'
 
-/** 첫 화면: 멤버면 여행방으로, 관리자면 여행방 관리, 아니면 로그인 */
+/** 첫 화면: 관리자·멤버는 여행방으로 바로, 아니면 로그인 */
 export default function Home() {
   const { data: session, error, reload } = useSession()
   if (error) return <ErrorScreen message={error.message} onRetry={reload} />
@@ -115,9 +115,17 @@ function Login({ onDone }: { onDone: () => void }) {
   )
 }
 
+/** 관리자: 여행방(전체 1개)이 있으면 바로 그 방으로, 없으면 만들기 */
 function AdminHome() {
-  const nav = useNavigate()
   const { data: trips, error, reload } = useLoad(() => api.listTrips(), [])
+  if (error) return <ErrorScreen message={error.message} onRetry={reload} />
+  if (!trips) return <Loading />
+  if (trips[0]) return <Navigate to={`/t/${trips[0].id}`} replace />
+  return <CreateTrip />
+}
+
+function CreateTrip() {
+  const nav = useNavigate()
   const [name, setName] = useState('')
   const [myName, setMyName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -125,10 +133,13 @@ function AdminHome() {
   async function create() {
     setBusy(true)
     try {
-      const trip = await api.createTrip(name.trim(), myName.trim() || undefined)
-      nav(`/admin/t/${trip.id}`)
+      const trip = await api.createTrip(name.trim(), myName.trim())
+      // 다음 할 일은 친구 초대
+      nav(`/t/${trip.id}/manage`, { replace: true })
     } catch (e) {
       alert((e as Error).message)
+      // 이미 방이 있으면(409) 그 방으로
+      if ((e as ApiError).status === 409) location.replace('/')
     } finally {
       setBusy(false)
     }
@@ -142,7 +153,7 @@ function AdminHome() {
   return (
     <Page>
       <TopBar
-        title="여행방 관리"
+        title="여행방 만들기"
         right={
           <button className="text-sm text-slate-500" onClick={logout}>
             로그아웃
@@ -151,36 +162,17 @@ function AdminHome() {
       />
       <main className="space-y-4 p-4">
         <Card className="space-y-3">
-          <Field label="새 여행방">
+          <Field label="여행 이름">
             <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="도쿄 3박 4일" />
           </Field>
           <Field label="내 이름" hint="이 이름으로 멤버가 돼서 지출 등록·정산에 같이 참여해요">
             <input className={inputCls} value={myName} onChange={(e) => setMyName(e.target.value)} placeholder="영범" />
           </Field>
-          <Button className="w-full" disabled={!name.trim() || busy} onClick={create}>
+          <Button className="w-full" disabled={!name.trim() || !myName.trim() || busy} onClick={create}>
             만들기
           </Button>
+          <p className="text-xs text-slate-500">여행방은 하나만 만들 수 있어요.</p>
         </Card>
-        {error && (
-          <p className="text-center text-sm text-amber-700">
-            {error.message}{' '}
-            <button className="underline" onClick={reload}>
-              다시 시도
-            </button>
-          </p>
-        )}
-        {trips && trips.length > 0 && (
-          <ul className="divide-y divide-slate-100 overflow-hidden rounded-2xl bg-white shadow-sm">
-            {trips.map((t) => (
-              <li key={t.id}>
-                <Link to={`/admin/t/${t.id}`} className="flex items-center justify-between px-4 py-3 active:bg-slate-50">
-                  <span className="font-medium">{t.name}</span>
-                  <span className="text-sm text-slate-500">멤버 {t.memberCount}명 ›</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        )}
       </main>
     </Page>
   )

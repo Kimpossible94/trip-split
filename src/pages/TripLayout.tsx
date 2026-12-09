@@ -37,31 +37,43 @@ export default function TripLayout() {
     session.member?.tripId === trip.id ? session.member.memberId : session.admin ? trip.adminMemberId : null
   const showTabs = !/\/(new|e\/)/.test(pathname)
   const ctx: TripCtx = { trip, expenses, session, me, reload }
+  const myName = trip.members.find((m) => m.id === me)?.name
+  // 관리 탭은 관리자에게만 렌더링한다 (친구 화면에는 관리 메뉴가 아예 없다)
+  const tabs = [
+    { to: `/t/${trip.id}`, label: '지출', end: true },
+    { to: `/t/${trip.id}/settle`, label: '정산', end: false },
+    ...(session.admin ? [{ to: `/t/${trip.id}/manage`, label: '관리', end: false }] : []),
+  ]
 
   return (
     <Page>
-      <div className={showTabs ? 'flex-1 pb-20' : 'flex-1'}>
+      {showTabs && (
+        <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur">
+          <div className="flex h-12 items-center gap-2 px-4">
+            <h1 className="flex-1 truncate text-base font-semibold">{trip.name}</h1>
+            <span className="shrink-0 text-sm text-slate-500">{myName ?? (session.admin ? '관리자' : '')}</span>
+          </div>
+          <nav className="flex">
+            {tabs.map((t) => (
+              <NavLink
+                key={t.to}
+                to={t.to}
+                end={t.end}
+                className={({ isActive }) =>
+                  `flex-1 border-b-2 py-2.5 text-center text-sm font-semibold ${
+                    isActive ? 'border-teal-700 text-teal-700' : 'border-transparent text-slate-400'
+                  }`
+                }
+              >
+                {t.label}
+              </NavLink>
+            ))}
+          </nav>
+        </header>
+      )}
+      <div className="flex-1">
         <Outlet context={ctx} />
       </div>
-      {showTabs && (
-        <nav className="fixed inset-x-0 bottom-0 z-10 mx-auto flex max-w-md border-t border-slate-200 bg-white pb-[env(safe-area-inset-bottom)]">
-          {[
-            { to: `/t/${trip.id}`, label: '지출', end: true },
-            { to: `/t/${trip.id}/settle`, label: '정산', end: false },
-          ].map((t) => (
-            <NavLink
-              key={t.to}
-              to={t.to}
-              end={t.end}
-              className={({ isActive }) =>
-                `flex-1 py-3.5 text-center text-sm font-semibold ${isActive ? 'text-teal-700' : 'text-slate-400'}`
-              }
-            >
-              {t.label}
-            </NavLink>
-          ))}
-        </nav>
-      )}
     </Page>
   )
 }

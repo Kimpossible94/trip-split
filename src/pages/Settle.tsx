@@ -1,4 +1,4 @@
-import { Card, TopBar } from '../components/ui'
+import { Card } from '../components/ui'
 import { formatMoney, formatRate, krwToJpyApprox } from '../lib/money'
 import { computeBalances, minTransfers, referenceRate } from '../lib/settle'
 import { useTrip } from './tripCtx'
@@ -15,7 +15,6 @@ export default function Settle() {
 
   return (
     <>
-      <TopBar title="정산" />
       <main className="space-y-4 p-4">
         <Card>
           <p className="mb-3 text-sm font-medium text-slate-600">송금할 돈</p>

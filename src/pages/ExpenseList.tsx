@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { Card, TopBar } from '../components/ui'
+import { Card } from '../components/ui'
 import { formatMoney } from '../lib/money'
 import { expenseSharesKrw } from '../lib/settle'
 import { expenseShares } from '../lib/split'
@@ -12,7 +12,7 @@ function dateLabel(d: string) {
 }
 
 export default function ExpenseList() {
-  const { trip, expenses, me, session } = useTrip()
+  const { trip, expenses, me } = useTrip()
   const order = trip.members.map((m) => m.id)
   const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
 
@@ -30,18 +30,7 @@ export default function ExpenseList() {
 
   return (
     <>
-      <TopBar
-        title={trip.name}
-        left={<span className="text-sm text-slate-500">{me ? nameOf(me) : '관리자'}</span>}
-        right={
-          session.admin ? (
-            <Link to={`/admin/t/${trip.id}`} className="text-sm font-semibold text-teal-700">
-              관리
-            </Link>
-          ) : undefined
-        }
-      />
-      <main className="space-y-4 p-4">
+      <main className="space-y-4 p-4 pb-24">
         <Card className="flex items-center justify-between">
           <div>
             <p className="text-xs text-slate-500">{me ? '내가 쓴 돈' : '전체 지출'} (원화 환산)</p>
@@ -95,7 +84,7 @@ export default function ExpenseList() {
       </main>
       <Link
         to="new"
-        className="fixed bottom-20 right-[max(1rem,calc(50vw-14rem+1rem))] z-20 rounded-full bg-teal-700 px-5 py-3.5 font-semibold text-white shadow-lg active:bg-teal-800"
+        className="fixed bottom-[calc(1.5rem+env(safe-area-inset-bottom))] right-[max(1rem,calc(50vw-14rem+1rem))] z-20 rounded-full bg-teal-700 px-5 py-3.5 font-semibold text-white shadow-lg active:bg-teal-800"
       >
         + 지출
       </Link>
