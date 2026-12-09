@@ -6,6 +6,7 @@ import type { Deps, ReceiptStore, Repo, StoredExpense } from './ports.js'
 interface MemberRow extends Member {
   tripId: string
   position: number
+  isAdmin: boolean
 }
 interface InviteRow {
   tokenHash: string
@@ -59,7 +60,13 @@ export function memoryDeps() {
     async getTrip(id) {
       const t = trips.get(id)
       if (!t) return null
-      return { id: t.id, name: t.name, members: tripMembers(id).map(({ id, name }) => ({ id, name })) }
+      const list = tripMembers(id)
+      return {
+        id: t.id,
+        name: t.name,
+        members: list.map(({ id, name }) => ({ id, name })),
+        adminMemberId: list.find((m) => m.isAdmin)?.id ?? null,
+      }
     },
     async lastRate(tripId) {
       const list = [...expenses.values()]
@@ -68,10 +75,11 @@ export function memoryDeps() {
       return list[0]?.krwPerJpyE4 ?? null
     },
 
-    async insertMember(tripId, m) {
+    async insertMember(tripId, m, isAdmin = false) {
       const list = tripMembers(tripId)
       if (list.some((x) => x.name === m.name)) return 'duplicate'
-      members.set(m.id, { ...m, tripId, position: (list.at(-1)?.position ?? -1) + 1 })
+      if (isAdmin && list.some((x) => x.isAdmin)) throw new Error('duplicate admin member')
+      members.set(m.id, { ...m, tripId, position: (list.at(-1)?.position ?? -1) + 1, isAdmin })
       return { ...m }
     },
     async deleteMember(tripId, memberId) {
@@ -86,6 +94,7 @@ export function memoryDeps() {
       return tripMembers(tripId).map((m) => ({
         id: m.id,
         name: m.name,
+        isAdmin: m.isAdmin,
         inviteExpiresAt:
           [...invites.values()]
             .find((i) => i.memberId === m.id && !i.usedAt && i.expiresAt > now)

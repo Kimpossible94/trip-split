@@ -17,10 +17,13 @@ create table if not exists public.members (
   name text not null check (char_length(name) between 1 and 20),
   -- 나머지 배분 순서 (초대한 순서)
   position integer not null,
+  -- 관리자 본인의 멤버 (여행방을 만들 때 관리자가 넣은 이름). 관리자 로그인으로 이 멤버로 참여한다
+  is_admin boolean not null default false,
   created_at timestamptz not null default now(),
   unique (trip_id, name)
 );
 create index if not exists members_trip_idx on public.members (trip_id, position);
+create unique index if not exists members_one_admin_per_trip on public.members (trip_id) where is_admin;
 
 -- 초대 토큰: 원문은 링크에만 있고 DB에는 SHA-256 해시만. 1회용, 7일 만료
 create table if not exists public.invites (

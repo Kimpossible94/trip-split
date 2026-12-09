@@ -126,10 +126,11 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     if (m === 'GET') return res.json(await deps.repo.listTrips())
     if (m === 'POST') {
       const p = newTripSchema.safeParse(await readJson(req))
-      if (!p.success) return res.fail(400, '여행 이름을 확인해 주세요')
+      if (!p.success) return res.fail(400, '여행 이름과 내 이름(20자까지)을 확인해 주세요')
       const trip = { id: deps.newId(), name: p.data.name }
       await deps.repo.insertTrip(trip)
-      return res.json({ ...trip, members: [] }, 201)
+      if (p.data.adminName) await deps.repo.insertMember(trip.id, { id: deps.newId(), name: p.data.adminName }, true)
+      return res.json(await deps.repo.getTrip(trip.id), 201)
     }
     return res.fail(405, 'method not allowed')
   }
@@ -173,6 +174,7 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     const memberId = seg[3].toLowerCase()
     if (!trip.members.some((x) => x.id === memberId)) return res.fail(404, NOT_FOUND)
     if (seg.length === 5 && seg[4] === 'invite' && m === 'POST') {
+      if (trip.adminMemberId === memberId) return res.fail(400, '관리자 본인은 초대 링크 없이 관리자 로그인으로 참여해요')
       // 재발급: 이전 초대와 기존 세션을 모두 끊는다
       await deps.repo.revokeMemberSessions(memberId, deps.now())
       return res.json(await issueInvite(deps, memberId), 201)

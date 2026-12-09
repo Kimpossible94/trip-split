@@ -10,6 +10,8 @@ export interface Trip {
   name: string
   /** 초대 순서. 나머지 배분 순서이기도 하다 */
   members: Member[]
+  /** 관리자 본인의 멤버 ID (관리자 로그인이면 이 멤버로 참여). 없으면 null */
+  adminMemberId: string | null
 }
 
 export interface ExpenseItem {

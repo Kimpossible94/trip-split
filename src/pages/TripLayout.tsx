@@ -32,7 +32,9 @@ export default function TripLayout() {
   if (!data) return <Loading />
 
   const { session, trip, expenses } = data
-  const me = session.member?.tripId === trip.id ? session.member.memberId : null
+  // 초대 링크로 들어온 멤버 → 그 멤버, 관리자 로그인 → 이 방의 관리자 본인 멤버 (없으면 보기만)
+  const me =
+    session.member?.tripId === trip.id ? session.member.memberId : session.admin ? trip.adminMemberId : null
   const showTabs = !/\/(new|e\/)/.test(pathname)
   const ctx: TripCtx = { trip, expenses, session, me, reload }
 

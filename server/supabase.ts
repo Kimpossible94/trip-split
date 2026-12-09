@@ -78,13 +78,18 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       const row = check(
         await db
           .from('trips')
-          .select('id,name,members(id,name,position)')
+          .select('id,name,members(id,name,position,is_admin)')
           .eq('id', tripId)
-          .maybeSingle<{ id: string; name: string; members: (Member & { position: number })[] }>(),
+          .maybeSingle<{ id: string; name: string; members: (Member & { position: number; is_admin: boolean })[] }>(),
       )
       if (!row) return null
-      const members = [...row.members].sort((a, b) => a.position - b.position).map(({ id, name }) => ({ id, name }))
-      return { id: row.id, name: row.name, members } satisfies Trip
+      const sorted = [...row.members].sort((a, b) => a.position - b.position)
+      return {
+        id: row.id,
+        name: row.name,
+        members: sorted.map(({ id, name }) => ({ id, name })),
+        adminMemberId: sorted.find((m) => m.is_admin)?.id ?? null,
+      } satisfies Trip
     },
     async lastRate(tripId) {
       const row = check(
@@ -101,7 +106,7 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       return row?.krw_per_jpy_e4 ?? null
     },
 
-    async insertMember(tripId, member) {
+    async insertMember(tripId, member, isAdmin = false) {
       const last = check(
         await db
           .from('members')
@@ -113,7 +118,13 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       )
       const r = await db
         .from('members')
-        .insert({ id: member.id, trip_id: tripId, name: member.name, position: (last?.position ?? -1) + 1 })
+        .insert({
+          id: member.id,
+          trip_id: tripId,
+          name: member.name,
+          position: (last?.position ?? -1) + 1,
+          is_admin: isAdmin,
+        })
       if (r.error?.code === '23505') return 'duplicate'
       check(r)
       return member
@@ -126,10 +137,10 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       const members = check(
         await db
           .from('members')
-          .select('id,name,position')
+          .select('id,name,position,is_admin')
           .eq('trip_id', tripId)
           .order('position')
-          .returns<(Member & { position: number })[]>(),
+          .returns<(Member & { position: number; is_admin: boolean })[]>(),
       )
       const ids = (members ?? []).map((m) => m.id)
       if (ids.length === 0) return []
@@ -156,6 +167,7 @@ export function supabaseRepo(db: SupabaseClient): Repo {
         (m): MemberStatus => ({
           id: m.id,
           name: m.name,
+          isAdmin: m.is_admin,
           inviteExpiresAt: (invites ?? []).find((i) => i.member_id === m.id)?.expires_at ?? null,
           activeSessions: (sessions ?? []).filter((s) => s.member_id === m.id).length,
         }),

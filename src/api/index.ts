@@ -46,6 +46,7 @@ export interface TripSummary {
 }
 
 export interface MemberStatus extends Member {
+  isAdmin: boolean
   inviteExpiresAt: string | null
   activeSessions: number
 }
@@ -72,7 +73,8 @@ export const api = {
 
   // 관리자
   listTrips: () => request<TripSummary[]>('GET', '/trips'),
-  createTrip: (name: string) => request<Trip>('POST', '/trips', { name }),
+  createTrip: (name: string, adminName?: string) =>
+    request<Trip>('POST', '/trips', adminName ? { name, adminName } : { name }),
   memberStatuses: (tripId: string) => request<MemberStatus[]>('GET', `${t(tripId)}/members`),
   addMember: (tripId: string, name: string) =>
     request<{ member: Member } & Invite>('POST', `${t(tripId)}/members`, { name }),

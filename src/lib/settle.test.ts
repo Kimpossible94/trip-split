@@ -5,6 +5,7 @@ import type { Expense, Trip } from './types'
 const trip: Trip = {
   id: 't',
   name: '도쿄',
+  adminMemberId: null,
   members: ['a', 'b', 'c', 'd'].map((id) => ({ id, name: id.toUpperCase() })),
 }
 let n = 0

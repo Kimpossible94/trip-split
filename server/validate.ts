@@ -6,7 +6,11 @@ const uuid = z.string().regex(UUID_RE, 'uuid 형식이 아니에요')
 const money = z.number().int().min(0).max(100_000_000)
 const name = z.string().trim().min(1).max(100)
 
-export const newTripSchema = z.object({ name })
+export const newTripSchema = z.object({
+  name,
+  /** 관리자 본인 이름. 넣으면 이 방의 멤버로 바로 등록된다 */
+  adminName: z.string().trim().min(1).max(20).optional(),
+})
 const rate = z.number().int().min(1).max(100_000_000)
 
 export const memberNameSchema = z.object({ name: z.string().trim().min(1).max(20) })

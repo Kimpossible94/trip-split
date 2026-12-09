@@ -184,6 +184,59 @@ describe('초대 링크', () => {
   })
 })
 
+describe('관리자도 멤버로', () => {
+  it('방을 만들 때 내 이름을 넣으면 첫 번째 멤버로 등록되고 adminMemberId가 그 멤버', async () => {
+    const admin = await loginAdmin()
+    const trip = (await admin.call('POST', '/api/trips', { name: '도쿄', adminName: '영범' })).body as Trip
+    expect(trip.members.map((m) => m.name)).toEqual(['영범'])
+    expect(trip.adminMemberId).toBe(trip.members[0].id)
+    await admin.call('POST', `/api/trips/${trip.id}/members`, { name: '지훈' })
+    const full = (await admin.call('GET', `/api/trips/${trip.id}`)).body as Trip
+    expect(full.members.map((m) => m.name)).toEqual(['영범', '지훈']) // 관리자가 나머지 배분 순서상 첫 번째
+    expect(full.adminMemberId).toBe(trip.members[0].id)
+  })
+  it('이름을 안 넣으면 멤버 없이 만들어지고 adminMemberId는 null', async () => {
+    const admin = await loginAdmin()
+    const trip = (await admin.call('POST', '/api/trips', { name: '도쿄' })).body as Trip
+    expect(trip.members).toEqual([])
+    expect(trip.adminMemberId).toBeNull()
+  })
+  it('관리자 세션으로 자기 멤버를 결제자로 지출 등록·정산 조회', async () => {
+    const admin = await loginAdmin()
+    const trip = (await admin.call('POST', '/api/trips', { name: '도쿄', adminName: '영범' })).body as Trip
+    const { token } = (await admin.call('POST', `/api/trips/${trip.id}/members`, { name: '지훈' })).body
+    const full = (await admin.call('GET', `/api/trips/${trip.id}`)).body as Trip
+    const e = expense(full, { payerId: full.adminMemberId! })
+    expect((await admin.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).status).toBe(200)
+    // 친구도 같은 지출을 본다
+    const { b } = await join(token)
+    const list = (await b.call('GET', `/api/trips/${trip.id}/expenses`)).body as Expense[]
+    expect(list[0].payerId).toBe(full.adminMemberId)
+    // 친구에게도 adminMemberId가 보인다 (누가 관리자인지 표시용)
+    expect((await b.call('GET', `/api/trips/${trip.id}`)).body.adminMemberId).toBe(full.adminMemberId)
+  })
+  it('관리자는 여행방마다 자기 멤버를 따로 가진다', async () => {
+    const admin = await loginAdmin()
+    const t1 = (await admin.call('POST', '/api/trips', { name: 'A', adminName: '영범' })).body as Trip
+    const t2 = (await admin.call('POST', '/api/trips', { name: 'B', adminName: '영범' })).body as Trip
+    expect(t1.adminMemberId).not.toBe(t2.adminMemberId)
+    // 다른 방의 관리자 멤버를 결제자로 쓸 수 없다
+    const e = expense(t2, { payerId: t1.adminMemberId! })
+    expect((await admin.call('PUT', `/api/trips/${t2.id}/expenses/${e.id}`, e)).status).toBe(400)
+  })
+  it('관리자 본인 멤버에는 초대 링크를 만들지 않는다', async () => {
+    const admin = await loginAdmin()
+    const trip = (await admin.call('POST', '/api/trips', { name: '도쿄', adminName: '영범' })).body as Trip
+    expect((await admin.call('POST', `/api/trips/${trip.id}/members/${trip.adminMemberId}/invite`)).status).toBe(400)
+    const st = (await admin.call('GET', `/api/trips/${trip.id}/members`)).body
+    expect(st[0]).toMatchObject({ name: '영범', isAdmin: true, inviteExpiresAt: null })
+  })
+  it('관리자 이름이 20자를 넘으면 400', async () => {
+    const admin = await loginAdmin()
+    expect((await admin.call('POST', '/api/trips', { name: '도쿄', adminName: 'x'.repeat(21) })).status).toBe(400)
+  })
+})
+
 describe('권한', () => {
   it('멤버는 관리자 기능을 못 쓴다', async () => {
     const admin = await loginAdmin()

@@ -110,24 +110,31 @@ export default function AdminTrip() {
           {!members.data ? (
             <p className="py-2 text-sm text-slate-500">불러오는 중…</p>
           ) : members.data.length === 0 ? (
-            <p className="py-2 text-sm text-slate-500">아직 멤버가 없어요. 나 자신도 초대해서 링크로 들어가세요.</p>
+            <p className="py-2 text-sm text-slate-500">아직 멤버가 없어요.</p>
           ) : (
             <ul className="divide-y divide-slate-100">
               {members.data.map((m) => (
                 <li key={m.id} className="flex items-center gap-2 py-3">
                   <div className="min-w-0 flex-1">
-                    <p className="font-medium">{m.name}</p>
+                    <p className="font-medium">
+                      {m.name}
+                      {m.isAdmin && <span className="ml-1 text-xs font-normal text-teal-700">나 (관리자)</span>}
+                    </p>
                     <p className="text-xs text-slate-500">
-                      {m.activeSessions > 0
+                      {m.isAdmin
+                        ? '관리자 로그인으로 참여'
+                        : m.activeSessions > 0
                         ? `입장함 (기기 ${m.activeSessions}대)`
                         : m.inviteExpiresAt
                           ? `초대 대기 · ${new Date(m.inviteExpiresAt).toLocaleDateString('ko-KR')}까지`
                           : '링크 만료·사용됨 (재발급 필요)'}
                     </p>
                   </div>
-                  <button className="px-2 text-sm text-teal-700" disabled={busy} onClick={() => reissue(m.id, m.name)}>
-                    재발급
-                  </button>
+                  {!m.isAdmin && (
+                    <button className="px-2 text-sm text-teal-700" disabled={busy} onClick={() => reissue(m.id, m.name)}>
+                      재발급
+                    </button>
+                  )}
                   <button className="px-2 text-sm text-slate-400" disabled={busy} onClick={() => remove(m.id, m.name)}>
                     삭제
                   </button>

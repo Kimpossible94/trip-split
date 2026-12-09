@@ -11,6 +11,7 @@ export interface TripSummary {
 }
 
 export interface MemberStatus extends Member {
+  isAdmin: boolean
   /** 아직 안 쓴, 만료 전 초대가 있으면 그 만료 시각 */
   inviteExpiresAt: string | null
   /** 살아 있는 세션 수 (입장했는지) */
@@ -31,15 +32,15 @@ export interface SessionRecord {
  * DB 접근. 지출·멤버 메서드는 tripId를 받아 그 방 안에서만 동작해야 한다.
  */
 export interface Repo {
-  insertTrip(trip: Omit<Trip, 'members'>): Promise<void>
+  insertTrip(trip: Omit<Trip, 'members' | 'adminMemberId'>): Promise<void>
   listTrips(): Promise<TripSummary[]>
   /** 멤버는 position 순서 */
   getTrip(tripId: string): Promise<Trip | null>
   /** 이 방에서 가장 최근에 저장된 엔화 지출의 환율 */
   lastRate(tripId: string): Promise<number | null>
 
-  /** 이름이 겹치면 'duplicate'. position은 마지막 + 1 */
-  insertMember(tripId: string, member: Member): Promise<Member | 'duplicate'>
+  /** 이름이 겹치면 'duplicate'. position은 마지막 + 1. isAdmin이면 관리자 본인 멤버 */
+  insertMember(tripId: string, member: Member, isAdmin?: boolean): Promise<Member | 'duplicate'>
   deleteMember(tripId: string, memberId: string): Promise<boolean>
   memberStatuses(tripId: string, now: Date): Promise<MemberStatus[]>
 

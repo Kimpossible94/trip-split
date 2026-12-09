@@ -119,12 +119,13 @@ function AdminHome() {
   const nav = useNavigate()
   const { data: trips, error, reload } = useLoad(() => api.listTrips(), [])
   const [name, setName] = useState('')
+  const [myName, setMyName] = useState('')
   const [busy, setBusy] = useState(false)
 
   async function create() {
     setBusy(true)
     try {
-      const trip = await api.createTrip(name.trim())
+      const trip = await api.createTrip(name.trim(), myName.trim() || undefined)
       nav(`/admin/t/${trip.id}`)
     } catch (e) {
       alert((e as Error).message)
@@ -152,6 +153,9 @@ function AdminHome() {
         <Card className="space-y-3">
           <Field label="새 여행방">
             <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="도쿄 3박 4일" />
+          </Field>
+          <Field label="내 이름" hint="이 이름으로 멤버가 돼서 지출 등록·정산에 같이 참여해요">
+            <input className={inputCls} value={myName} onChange={(e) => setMyName(e.target.value)} placeholder="영범" />
           </Field>
           <Button className="w-full" disabled={!name.trim() || busy} onClick={create}>
             만들기
