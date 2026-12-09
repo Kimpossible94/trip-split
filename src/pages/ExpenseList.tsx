@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom'
+import InstallHint from '../components/InstallHint'
 import { Card } from '../components/ui'
 import { formatMoney } from '../lib/money'
 import { expenseSharesKrw } from '../lib/settle'
@@ -32,6 +33,7 @@ export default function ExpenseList() {
   return (
     <>
       <main className="space-y-4 p-4 pb-24">
+        <InstallHint />
         <Card className="flex items-center justify-between">
           <div>
             <p className="text-xs text-slate-500">{me ? '내가 쓴 돈' : '전체 지출'} (원화 환산)</p>
