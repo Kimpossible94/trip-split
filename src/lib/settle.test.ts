@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { computeBalances, expenseKrw, expenseSharesKrw, minTransfers, referenceRate } from './settle'
+import { computeBalances, expenseKrw, expenseSharesKrw, minTransfers, referenceRate, settlementOrder } from './settle'
 import type { CountedExpense, Expense, Trip } from './types'
 
 const trip: Trip = {
@@ -192,5 +192,25 @@ describe('minTransfers (최소 송금)', () => {
       const nz = vals.filter((v) => v !== 0).length
       expect(ts.length).toBeLessThanOrEqual(Math.max(0, nz - 1))
     }
+  })
+})
+
+describe('멤버 목록에 없는 id가 지출에 남은 경우 (멤버 삭제와 저장이 엇갈림)', () => {
+  const ghost = 'zzz-deleted'
+  const expenses = [
+    exp({ payerId: 'a', amount: 1000, participantIds: ['a', 'b', ghost] }),
+    exp({ payerId: ghost, amount: 2001, participantIds: ['c', 'd'] }),
+  ]
+  it('정산이 깨지지 않고, 그 id도 끝에 넣어 합이 맞는다', () => {
+    expect(settlementOrder(trip, expenses)).toEqual([...order, ghost])
+    const bs = computeBalances(trip, expenses)
+    expect(bs.map((b) => b.memberId)).toEqual([...order, ghost])
+    expect(sum(bs.map((b) => b.balanceKrw))).toBe(0)
+    expect(sum(bs.map((b) => b.paidKrw))).toBe(sum(bs.map((b) => b.owedKrw)))
+    const ts = minTransfers(bs)
+    expect(Object.values(applyTransfers(Object.fromEntries(bs.map((b) => [b.memberId, b.balanceKrw])), ts)).every((v) => v === 0)).toBe(true)
+  })
+  it('평소에는 멤버만 (몫이 0인 멤버도 포함)', () => {
+    expect(computeBalances(trip, [exp({ payerId: 'a', amount: 100, participantIds: ['a'] })]).map((b) => b.memberId)).toEqual(order)
   })
 })

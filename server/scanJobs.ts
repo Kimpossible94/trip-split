@@ -20,6 +20,8 @@ export const LEASE_MS = 120_000
 export const CRON_BATCH = 3
 /** 앱을 열 때 깨울 개수 */
 export const KICK_BATCH = 2
+/** 방마다 하루(일본 날짜) 분석 시도 상한 (무료 티어 보호) */
+export const DAILY_SCAN_CAP = 200
 
 /** n번째 시도가 실패한 뒤 기다릴 시간: 1, 2, 4, 8분 … 최대 30분 */
 export function backoffMs(attempts: number): number {
@@ -103,7 +105,7 @@ export function claim(
   deps: Deps,
   opts: { limit: number; tripId?: string; expenseId?: string },
 ): Promise<ScanJob[]> {
-  return deps.repo.claimScans({ now: deps.now(), leaseMs: LEASE_MS, maxAttempts: MAX_ATTEMPTS, ...opts })
+  return deps.repo.claimScans({ now: deps.now(), leaseMs: LEASE_MS, maxAttempts: MAX_ATTEMPTS, dailyCap: DAILY_SCAN_CAP, ...opts })
 }
 
 /** 가져온 지출들을 분석한다. 하나가 실패해도 나머지는 계속 (실패한 것은 잠금이 풀리면 다시 가져간다) */

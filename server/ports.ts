@@ -92,7 +92,8 @@ export interface Repo {
 
   /** 이름이 겹치면 'duplicate'. position은 마지막 + 1. isAdmin이면 관리자 본인 멤버 */
   insertMember(tripId: string, member: Member, isAdmin?: boolean): Promise<Member | 'duplicate'>
-  deleteMember(tripId: string, memberId: string): Promise<boolean>
+  /** 지웠으면 true, 없으면 false, 결제자로 남은 지출이 있으면(FK) 'in_use' */
+  deleteMember(tripId: string, memberId: string): Promise<boolean | 'in_use'>
   memberStatuses(tripId: string, now: Date): Promise<MemberStatus[]>
 
   /** 그 멤버의 기존 초대를 모두 지우고 새 초대를 넣는다 */
@@ -105,16 +106,19 @@ export interface Repo {
   revokeSession(id: string, now: Date): Promise<void>
   revokeMemberSessions(memberId: string, now: Date): Promise<void>
 
-  /** 최근 시도부터 limit개 */
-  recentLoginAttempts(limit: number): Promise<{ ok: boolean; at: Date }[]>
-  recordLoginAttempt(ok: boolean, at: Date): Promise<void>
+  /**
+   * 관리자 로그인 시작: 잠금 판정과 시도 기록을 한 번에 원자적으로 한다 (DB 함수 admin_login_begin).
+   * 잠겨 있으면 lockedUntil, 아니면 '실패'로 미리 기록한 시도의 id. 비밀번호가 맞으면 markLoginOk로 바꾼다
+   */
+  beginLogin(ip: string, now: Date): Promise<{ attemptId: string } | { lockedUntil: Date }>
+  markLoginOk(attemptId: string): Promise<void>
 
   listExpenses(tripId: string): Promise<StoredExpense[]>
   getExpense(tripId: string, expenseId: string): Promise<StoredExpense | null>
-  /** 이 방의 지출이 있으면 고치고 반환, 없으면 null */
-  updateExpense(tripId: string, e: StoredExpense, scan?: ScanWrite): Promise<StoredExpense | null>
-  /** 새로 만든다. 같은 id가 (다른 방에라도) 이미 있으면 'conflict' */
-  insertExpense(tripId: string, e: StoredExpense, scan?: ScanWrite): Promise<StoredExpense | 'conflict'>
+  /** 이 방의 지출이 있으면 고치고 반환, 없으면 null. 사진 경로가 다른 지출에 이미 붙어 있으면 'path_taken' */
+  updateExpense(tripId: string, e: StoredExpense, scan?: ScanWrite): Promise<StoredExpense | null | 'path_taken'>
+  /** 새로 만든다. 같은 id가 (다른 방에라도) 이미 있으면 'conflict', 사진 경로가 이미 쓰이면 'path_taken' */
+  insertExpense(tripId: string, e: StoredExpense, scan?: ScanWrite): Promise<StoredExpense | 'conflict' | 'path_taken'>
 
   /**
    * 분석할 지출을 잠그고 가져온다 (동시에 불러도 같은 지출을 두 번 주지 않는다).
@@ -126,6 +130,8 @@ export interface Repo {
     leaseMs: number
     limit: number
     maxAttempts: number
+    /** 방마다 하루(일본 날짜) 분석 시도 상한. 닿으면 그 방 것은 가져가지 않는다 */
+    dailyCap: number
     tripId?: string
     expenseId?: string
   }): Promise<ScanJob[]>
@@ -145,6 +151,8 @@ export interface ReceiptStore {
   remove(paths: string[]): Promise<void>
   /** 없으면 null */
   download(path: string): Promise<Uint8Array | null>
+  /** 폴더(<tripId>) 안의 사진과 올린 시각 */
+  list(folder: string): Promise<{ path: string; createdAt: Date }[]>
 }
 
 export interface Config {

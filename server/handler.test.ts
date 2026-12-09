@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { ReceiptScan } from '../src/lib/receipt'
 import type { Expense, Trip } from '../src/lib/types'
-import { LOCK_MS } from './auth'
+import { LOCK_MS, MAX_GLOBAL_FAILS } from './auth'
+import { ORPHAN_RECEIPT_MS } from './cleanup'
 import { handle } from './handler'
 import { TEST_CRON_SECRET, TEST_PASSWORD, memoryDeps } from './memory'
-import { LEASE_MS, MAX_ATTEMPTS, backoffMs } from './scanJobs'
+import { DAILY_SCAN_CAP, LEASE_MS, MAX_ATTEMPTS, backoffMs } from './scanJobs'
 
 let env: ReturnType<typeof memoryDeps>
 
@@ -129,6 +130,36 @@ describe('관리자 로그인', () => {
     for (let i = 0; i < 4; i++) await b.call('POST', '/api/admin/login', { password: 'nope' })
     expect((await b.call('POST', '/api/admin/login', { password: TEST_PASSWORD })).status).toBe(200)
   })
+  it('동시에 10번 틀려도 정확히 5번만 비밀번호를 확인하고 나머지는 잠금', async () => {
+    const b = browser()
+    const rs = await Promise.all(
+      Array.from({ length: 10 }, () => b.call('POST', '/api/admin/login', { password: 'nope' })),
+    )
+    expect(rs.filter((r) => r.status === 401)).toHaveLength(5)
+    expect(rs.filter((r) => r.status === 429)).toHaveLength(5)
+    expect(env.attempts).toHaveLength(5)
+  })
+  it('잠금은 IP별: 한 IP가 5번 틀려도 다른 IP의 관리자는 로그인된다', async () => {
+    const attacker = { 'x-real-ip': '203.0.113.9' }
+    for (let i = 0; i < 5; i++) await browser().call('POST', '/api/admin/login', { password: 'nope' }, attacker)
+    expect((await browser().call('POST', '/api/admin/login', { password: TEST_PASSWORD }, attacker)).status).toBe(429)
+    // x-forwarded-for는 첫 값(클라이언트)만 본다
+    const me = { 'x-forwarded-for': '198.51.100.7, 10.0.0.1' }
+    expect((await browser().call('POST', '/api/admin/login', { password: TEST_PASSWORD }, me)).status).toBe(200)
+    expect(env.attempts.map((a) => a.ip)).toContain('198.51.100.7')
+  })
+  it('전체 실패가 50회면 모든 IP가 잠긴다 (분산 시도 방어)', async () => {
+    for (let i = 0; i < MAX_GLOBAL_FAILS; i++)
+      await browser().call('POST', '/api/admin/login', { password: 'nope' }, { 'x-real-ip': `203.0.113.${i % 20}` })
+    const fresh = { 'x-real-ip': '198.51.100.7' }
+    expect((await browser().call('POST', '/api/admin/login', { password: TEST_PASSWORD }, fresh)).status).toBe(429)
+    env.advance(LOCK_MS + 1000)
+    expect((await browser().call('POST', '/api/admin/login', { password: TEST_PASSWORD }, fresh)).status).toBe(200)
+  })
+  it('관리자 세션은 30일 (여행 중에 풀리지 않게)', async () => {
+    const r = await browser().call('POST', '/api/admin/login', { password: TEST_PASSWORD })
+    expect(r.setCookie[0]).toContain(`Max-Age=${30 * 24 * 3600}`)
+  })
   it('로그아웃하면 세션이 끊긴다', async () => {
     const admin = await loginAdmin()
     const cookie = admin.jar.get('ts_admin')!
@@ -228,6 +259,45 @@ describe('초대 링크', () => {
     expect((await join(again2.body.token)).r.status).toBe(200)
     expect((await join(again.body.token, phone)).r.status).toBe(200)
     expect((await phone.call('GET', `/api/trips/${trip.id}`)).status).toBe(200)
+  })
+  it('재발급 경합: 재발급 도중 이전 토큰으로 입장해도 그 세션은 끊긴다', async () => {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const repo = env.deps.repo
+    const replace = repo.replaceInvite.bind(repo)
+    let racer: Browser | null = null
+    // 초대를 바꾸기 직전에 이전 토큰으로 입장하는 요청이 끼어든다
+    repo.replaceInvite = async (...args) => {
+      if (!racer) {
+        const j = await join(tokens[0])
+        expect(j.r.status).toBe(200)
+        racer = j.b
+      }
+      return replace(...args)
+    }
+    const again = await admin.call('POST', `/api/trips/${trip.id}/members/${trip.members[0].id}/invite`)
+    expect(again.status).toBe(201)
+    expect((await racer!.call('GET', `/api/trips/${trip.id}`)).status).toBe(401)
+    expect((await join(tokens[0])).r.status).toBe(410)
+    expect((await join(again.body.token)).r.status).toBe(200)
+  })
+  it('카카오톡·라인·인스타 인앱 브라우저에서는 초대를 쓰지 않고, 일반 브라우저에서는 그대로 쓸 수 있다', async () => {
+    const admin = await loginAdmin()
+    const { tokens } = await makeTrip(admin)
+    const uas = {
+      kakaotalk: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 KAKAOTALK 10.9.0',
+      line: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari Line/14.19.0',
+      instagram: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Instagram 357.0',
+    }
+    for (const [kind, ua] of Object.entries(uas)) {
+      const r = await browser().call('POST', '/api/invites/redeem', { token: tokens[0] }, { 'user-agent': ua })
+      expect(r.status).toBe(409)
+      expect(r.body.inApp).toBe(kind)
+    }
+    const safari =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
+    const ok = await browser().call('POST', '/api/invites/redeem', { token: tokens[0] }, { 'user-agent': safari })
+    expect(ok.status).toBe(200)
   })
   it('멤버 상태: 초대 대기 / 입장함', async () => {
     const admin = await loginAdmin()
@@ -681,5 +751,82 @@ describe('라우팅', () => {
     const admin = await loginAdmin()
     const { trip } = await makeTrip(admin)
     expect((await admin.call('GET', `/api?__path=trips/${trip.id}`)).body.id).toBe(trip.id)
+  })
+})
+
+describe('보안 리뷰 (사진 경로·상한·정리·멤버 삭제 경합)', () => {
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b } = await join(tokens[0])
+    return { admin, trip, b }
+  }
+  const upload = async (b: Browser, trip: Trip) =>
+    (await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)).body.path as string
+
+  it('다른 지출에 붙은 사진 경로는 쓸 수 없다 (그 지출을 지워 사진이 사라지는 것 방지)', async () => {
+    const { trip, b } = await setup()
+    const path = await upload(b, trip)
+    const a = expense(trip, { receiptPath: path })
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${a.id}`, a)).status).toBe(200)
+    const other = expense(trip, { receiptPath: path })
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${other.id}`, other)).status).toBe(409)
+    // 이미 있는 지출을 고쳐서 가리키는 것도
+    const c = expense(trip)
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${c.id}`, c)
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${c.id}`, { ...c, receiptPath: path })).status).toBe(409)
+    // 같은 지출을 다시 저장하는 것은 괜찮다
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${a.id}`, { ...a, store: '바꿈' })).status).toBe(200)
+  })
+
+  it('방마다 하루 분석 시도 상한에 닿으면 더 가져가지 않고 대기로 남긴다 (다음 날 이어서)', async () => {
+    const { trip, b } = await setup()
+    env.scanUsage.set(`${trip.id}:2026-12-18`, DAILY_SCAN_CAP)
+    const e = expense(trip, { amount: null, store: '', receiptPath: await upload(b, trip) })
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).status).toBe(200)
+    await env.flush()
+    expect(env.state.scanned).toHaveLength(0)
+    expect(env.expenseRow(e.id)!.scanStatus).toBe('pending')
+    env.advance(24 * 3600_000)
+    expect((await b.call('POST', `/api/trips/${trip.id}/scans/kick`)).body.claimed).toBe(1)
+    await env.flush()
+    expect(env.state.scanned).toHaveLength(1)
+    expect(env.scanUsage.get(`${trip.id}:2026-12-19`)).toBe(1)
+  })
+
+  it('지출에 붙지 않은 사진은 24시간 뒤 cron 호출 때 지운다 (붙은 사진은 남긴다)', async () => {
+    const { trip, b } = await setup()
+    const kept = await upload(b, trip)
+    const orphan = await upload(b, trip)
+    const e = expense(trip, { receiptPath: kept })
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    const cron = () => browser().call('POST', '/api/internal/scan-due', undefined, { 'x-cron-secret': TEST_CRON_SECRET })
+
+    await cron()
+    await env.flush()
+    expect(env.files.has(orphan)).toBe(true) // 아직 24시간 전
+
+    env.advance(ORPHAN_RECEIPT_MS + 60_000) // 정각 + 1분 (정리하는 분)
+    await cron()
+    await env.flush()
+    expect(env.files.has(orphan)).toBe(false)
+    expect(env.files.has(kept)).toBe(true)
+  })
+
+  it('멤버 삭제와 지출 저장이 엇갈려도(검사 뒤 저장) 결제자는 지워지지 않는다: 409', async () => {
+    const { admin, trip, b } = await setup()
+    const target = trip.members[2]
+    const repo = env.deps.repo
+    const list = repo.listExpenses.bind(repo)
+    // 삭제 전 검사가 끝난 직후에 그 멤버가 결제한 지출이 저장되는 경우
+    repo.listExpenses = async (tripId) => {
+      const before = await list(tripId)
+      const e = expense(trip, { payerId: target.id })
+      await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+      return before
+    }
+    expect((await admin.call('DELETE', `/api/trips/${trip.id}/members/${target.id}`)).status).toBe(409)
+    repo.listExpenses = list
+    expect((await admin.call('GET', `/api/trips/${trip.id}`)).body.members.map((m: { id: string }) => m.id)).toContain(target.id)
   })
 })

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readServerConfig } from './config'
 
 const jwt = (role: string) =>
@@ -11,6 +11,16 @@ const base = {
 }
 
 describe('readServerConfig', () => {
+  it('ADMIN_PASSWORD가 12자 미만이면 실패시키지 않고 경고만 (값은 로그에 넣지 않는다)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    expect(readServerConfig({ ...base, ADMIN_PASSWORD: 'short-pw' }).adminPassword).toBe('short-pw')
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(String(warn.mock.calls[0][0])).not.toContain('short-pw')
+    warn.mockClear()
+    readServerConfig({ ...base, ADMIN_PASSWORD: 'long-enough-password' })
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
+  })
   it('정상 값', () => {
     expect(readServerConfig(base)).toEqual({
       supabaseUrl: 'https://abcd.supabase.co',

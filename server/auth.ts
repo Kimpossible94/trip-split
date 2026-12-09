@@ -6,11 +6,14 @@ export const MEMBER_COOKIE = 'ts_member'
 const MIN = 60_000
 const DAY = 24 * 60 * MIN
 const HOUR = 60 * MIN
-export const ADMIN_SESSION_MS = 7 * DAY
+// 여행(12/18~) 중에 관리자 로그인이 풀리지 않게 넉넉히
+export const ADMIN_SESSION_MS = 30 * DAY
 export const MEMBER_SESSION_MS = 60 * DAY
 export const INVITE_MS = 24 * HOUR
+/** 로그인 실패를 세는 창. IP별 5회, 전체 50회 */
 export const LOCK_MS = 15 * MIN
 export const MAX_FAILS = 5
+export const MAX_GLOBAL_FAILS = 50
 
 export type SessionKind = 'admin' | 'member'
 
@@ -83,12 +86,37 @@ export function setCookie(name: string, value: string, maxAgeMs: number): string
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`
 }
 
+export interface LoginAttempt {
+  ip: string
+  ok: boolean
+  at: Date
+}
+
 /**
- * 관리자 로그인 잠금. recent는 최근 시도부터 최대 MAX_FAILS개.
- * 가장 최근 5번이 모두 실패이고 마지막 실패가 15분 안이면 잠김 (성공하면 풀린다).
+ * 관리자 로그인 잠금 (DB 함수 admin_login_begin과 같은 규칙).
+ * 마지막 성공 뒤, 최근 15분 안의 실패가 IP별 5회 또는 전체 50회 이상이면 잠김.
+ * 풀리는 시각은 한도째 최근 실패가 15분 창 밖으로 나갈 때. 잠겨 있지 않으면 null
  */
-export function lockState(recent: { ok: boolean; at: Date }[], now: Date): { locked: false } | { locked: true; until: Date } {
-  if (recent.length < MAX_FAILS || recent.slice(0, MAX_FAILS).some((a) => a.ok)) return { locked: false }
-  const until = new Date(recent[0].at.getTime() + LOCK_MS)
-  return until > now ? { locked: true, until } : { locked: false }
+export function loginLockedUntil(attempts: LoginAttempt[], ip: string, now: Date): Date | null {
+  const until = (list: LoginAttempt[], max: number): number => {
+    const lastOk = Math.max(-Infinity, ...list.filter((a) => a.ok).map((a) => a.at.getTime()))
+    const fails = list
+      .filter((a) => !a.ok && a.at.getTime() > now.getTime() - LOCK_MS && a.at.getTime() > lastOk)
+      .map((a) => a.at.getTime())
+      .sort((a, b) => b - a)
+    return fails.length >= max ? fails[max - 1] + LOCK_MS : -Infinity
+  }
+  const t = Math.max(until(attempts.filter((a) => a.ip === ip), MAX_FAILS), until(attempts, MAX_GLOBAL_FAILS))
+  return t > now.getTime() ? new Date(t) : null
+}
+
+/**
+ * 요청한 사람의 IP. Vercel은 x-forwarded-for를 실제 클라이언트 IP로 덮어써 위조를 막고, x-real-ip도 같은 값이다
+ * (https://vercel.com/docs/headers/request-headers). 없으면(로컬 등) 'unknown' 하나로 묶인다
+ */
+export function clientIp(headers: Headers): string {
+  const first = (v: string | null) => v?.split(',')[0]?.trim() || null
+  const ip =
+    first(headers.get('x-real-ip')) ?? first(headers.get('x-vercel-forwarded-for')) ?? first(headers.get('x-forwarded-for'))
+  return (ip ?? 'unknown').slice(0, 64)
 }

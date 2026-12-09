@@ -4,10 +4,9 @@ import {
   ADMIN_COOKIE,
   ADMIN_SESSION_MS,
   INVITE_MS,
-  MAX_FAILS,
   MEMBER_COOKIE,
   MEMBER_SESSION_MS,
-  lockState,
+  clientIp,
   parseCookies,
   cronSecretMatches,
   passwordMatches,
@@ -19,6 +18,8 @@ import {
 } from './auth.js'
 import type { Deps, ScanWrite, SessionRecord, StoredExpense } from './ports.js'
 import { currentRate } from './rate.js'
+import { detectInApp } from '../src/lib/inapp.js'
+import { cleanupOrphanReceipts, isCleanupMinute } from './cleanup.js'
 import { CRON_BATCH, KICK_BATCH, claimAndRunInBackground } from './scanJobs.js'
 import {
   UUID_RE,
@@ -107,6 +108,8 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     if (!secret) return res.fail(404, NOT_FOUND)
     if (!cronSecretMatches(req.headers.get('x-cron-secret'), secret)) return res.fail(401, 'unauthorized')
     if (m !== 'POST') return res.fail(405, 'method not allowed')
+    // 한 시간에 한 번: 지출에 붙지 않은 오래된 사진 정리 (응답 뒤에)
+    if (isCleanupMinute(deps.now())) deps.background(cleanupOrphanReceipts(deps))
     // 잠가 가져오고 바로 응답한다 (pg_net은 응답을 오래 기다리지 않는다). 분석은 응답 뒤에
     return res.json({ claimed: await claimAndRunInBackground(deps, { limit: CRON_BATCH }) }, 202)
   }
@@ -195,15 +198,19 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     if (!trip.members.some((x) => x.id === memberId)) return res.fail(404, NOT_FOUND)
     if (seg.length === 5 && seg[4] === 'invite' && m === 'POST') {
       if (trip.adminMemberId === memberId) return res.fail(400, '관리자 본인은 초대 링크 없이 관리자 로그인으로 참여해요')
-      // 재발급: 이전 초대와 기존 세션을 모두 끊는다
+      // 재발급: 초대를 먼저 바꾸고(이전 토큰 무효) 그다음 세션을 끊는다.
+      // 반대 순서면 그 사이 이전 토큰으로 입장한 세션이 살아남는다
+      const invite = await issueInvite(deps, memberId)
       await deps.repo.revokeMemberSessions(memberId, deps.now())
-      return res.json(await issueInvite(deps, memberId), 201)
+      return res.json(invite, 201)
     }
     if (seg.length === 4 && m === 'DELETE') {
       const used = (await deps.repo.listExpenses(tripId)).some((e) => expenseMentions(e, memberId))
       if (used) return res.fail(409, '지출에 들어 있는 멤버는 삭제할 수 없어요')
+      // 멤버를 먼저 지우면 초대·세션도 함께 지워진다(cascade). 세션은 그다음 한 번 더 끊는다
+      const gone = await deps.repo.deleteMember(tripId, memberId)
+      if (gone === 'in_use') return res.fail(409, '지출에 들어 있는 멤버는 삭제할 수 없어요')
       await deps.repo.revokeMemberSessions(memberId, deps.now())
-      await deps.repo.deleteMember(tripId, memberId)
       return res.json(null, 204)
     }
     return res.fail(405, 'method not allowed')
@@ -259,15 +266,16 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
 
 async function adminLogin(req: Request, deps: Deps, res: Res): Promise<Response> {
   const now = deps.now()
-  const lock = lockState(await deps.repo.recentLoginAttempts(MAX_FAILS), now)
-  if (lock.locked) {
-    const minutes = Math.ceil((lock.until.getTime() - now.getTime()) / 60_000)
+  // 잠금 판정 + 시도 기록(일단 실패로)을 한 번에. 동시에 여러 번 틀려도 한도를 넘지 못한다
+  const gate = await deps.repo.beginLogin(clientIp(req.headers), now)
+  if ('lockedUntil' in gate) {
+    const minutes = Math.ceil((gate.lockedUntil.getTime() - now.getTime()) / 60_000)
     return res.fail(429, `로그인을 너무 많이 틀렸어요. ${minutes}분 뒤에 다시 시도해 주세요`, { retryAfterMinutes: minutes })
   }
   const p = loginSchema.safeParse(await readJson(req))
   const ok = p.success && passwordMatches(p.data.password, deps.config.adminPassword)
-  await deps.repo.recordLoginAttempt(ok, now)
   if (!ok) return res.fail(401, '비밀번호가 맞지 않아요')
+  await deps.repo.markLoginOk(gate.attemptId)
   const id = deps.newId()
   await deps.repo.insertSession({ id, kind: 'admin', memberId: null, expiresAt: new Date(now.getTime() + ADMIN_SESSION_MS) })
   res.cookies.push(setCookie(ADMIN_COOKIE, signSession(deps.config.sessionSecret, 'admin', id), ADMIN_SESSION_MS))
@@ -278,6 +286,9 @@ async function redeemInvite(req: Request, deps: Deps, res: Res): Promise<Respons
   const p = redeemSchema.safeParse(await readJson(req))
   const bad = () => res.fail(410, '이미 사용했거나 만료된 초대 링크예요. 관리자에게 새 링크를 받아 주세요')
   if (!p.success) return bad()
+  // 카카오톡 등 인앱 브라우저에서는 쓰지 않는다: 쿠키가 그 앱 안에만 남아 1회용 초대가 헛되이 사라진다
+  const inApp = detectInApp(req.headers.get('user-agent'))
+  if (inApp) return res.fail(409, '앱 안의 브라우저에서는 입장할 수 없어요. Safari나 Chrome으로 열어 주세요', { inApp })
   const now = deps.now()
   const used = await deps.repo.consumeInvite(sha256hex(p.data.token), now)
   if (!used) return bad()
@@ -381,11 +392,14 @@ async function putExpense(req: Request, deps: Deps, res: Res, trip: Trip, expens
     }
   }
 
+  const pathTaken = () => res.fail(409, '이 사진은 이미 다른 지출에 붙어 있어요. 사진을 다시 올려 주세요')
   let saved = await deps.repo.updateExpense(trip.id, e, scan)
+  if (saved === 'path_taken') return pathTaken()
   if (!saved) {
     const r = await deps.repo.insertExpense(trip.id, e, scan)
     // 다른 방의 지출 ID를 쓰려는 경우: 존재 여부를 드러내지 않고 404
     if (r === 'conflict') return res.fail(404, NOT_FOUND)
+    if (r === 'path_taken') return pathTaken()
     saved = r
   }
   if (before?.receiptPath && before.receiptPath !== saved.receiptPath) {

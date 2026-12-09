@@ -3,7 +3,7 @@ import ws from 'ws'
 import { waitUntil } from '@vercel/functions'
 import type { ReceiptScan } from '../src/lib/receipt.js'
 import type { Member, ScanStatus, Trip } from '../src/lib/types.js'
-import { inviteStatus, newToken } from './auth.js'
+import { LOCK_MS, MAX_FAILS, MAX_GLOBAL_FAILS, inviteStatus, newToken } from './auth.js'
 import { readServerConfig } from './config.js'
 import type {
   Deps,
@@ -96,6 +96,8 @@ const EXP_COLS =
   'amount_manual,scan_status,scan_error,scan_result,scan_lock,updated_at,created_at'
 
 type PgError = { message: string; code?: string } | null
+/** 사진 경로 unique index(migrations/006) 위반 */
+const receiptPathTaken = (e: PgError) => e?.code === '23505' && e.message.includes('expenses_receipt_path_key')
 function check<T>(r: { data: T; error: PgError }): T {
   if (r.error) throw new Error(`supabase: ${r.error.code ?? ''} ${r.error.message}`)
   return r.data
@@ -175,8 +177,10 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       return member
     },
     async deleteMember(tripId, memberId) {
-      const rows = check(await db.from('members').delete().eq('trip_id', tripId).eq('id', memberId).select('id'))
-      return (rows ?? []).length > 0
+      const r = await db.from('members').delete().eq('trip_id', tripId).eq('id', memberId).select('id')
+      // 그 사이 이 멤버가 결제한 지출이 저장됐으면 FK(on delete restrict)가 막는다
+      if (r.error?.code === '23503') return 'in_use'
+      return (check(r) ?? []).length > 0
     },
     async memberStatuses(tripId, now) {
       const members = check(
@@ -291,19 +295,23 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       )
     },
 
-    async recentLoginAttempts(limit) {
+    async beginLogin(ip, now) {
+      // 판정 + 기록을 DB 함수 하나에서 advisory lock으로: migrations/006_security.sql
       const rows = check(
-        await db
-          .from('login_attempts')
-          .select('ok,at')
-          .order('at', { ascending: false })
-          .limit(limit)
-          .returns<{ ok: boolean; at: string }[]>(),
-      )
-      return (rows ?? []).map((r) => ({ ok: r.ok, at: new Date(r.at) }))
+        await db.rpc('admin_login_begin', {
+          p_ip: ip,
+          p_now: now.toISOString(),
+          p_window_seconds: LOCK_MS / 1000,
+          p_max_per_ip: MAX_FAILS,
+          p_max_global: MAX_GLOBAL_FAILS,
+        }),
+      ) as { attempt_id: number | null; locked_until: string | null }[] | null
+      const row = rows?.[0]
+      if (!row) throw new Error('supabase: admin_login_begin returned no row')
+      return row.locked_until ? { lockedUntil: new Date(row.locked_until) } : { attemptId: String(row.attempt_id) }
     },
-    async recordLoginAttempt(ok, at) {
-      check(await db.from('login_attempts').insert({ ok, at: at.toISOString() }))
+    async markLoginOk(attemptId) {
+      check(await db.from('login_attempts').update({ ok: true }).eq('id', Number(attemptId)))
     },
 
     async listExpenses(tripId) {
@@ -325,15 +333,15 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       return row ? toExpense(row) : null
     },
     async updateExpense(tripId, e, scan) {
-      const row = check(
-        await db
-          .from('expenses')
-          .update({ ...expensePatch(e), ...scanColumns(scan), updated_at: new Date().toISOString() })
-          .eq('trip_id', tripId)
-          .eq('id', e.id)
-          .select(EXP_COLS)
-          .maybeSingle<ExpenseRow>(),
-      )
+      const r = await db
+        .from('expenses')
+        .update({ ...expensePatch(e), ...scanColumns(scan), updated_at: new Date().toISOString() })
+        .eq('trip_id', tripId)
+        .eq('id', e.id)
+        .select(EXP_COLS)
+        .maybeSingle<ExpenseRow>()
+      if (receiptPathTaken(r.error)) return 'path_taken'
+      const row = check(r)
       return row ? toExpense(row) : null
     },
     async insertExpense(tripId, e, scan) {
@@ -342,13 +350,14 @@ export function supabaseRepo(db: SupabaseClient): Repo {
         .insert({ id: e.id, trip_id: tripId, ...expensePatch(e), ...scanColumns(scan) })
         .select(EXP_COLS)
         .single<ExpenseRow>()
+      if (receiptPathTaken(r.error)) return 'path_taken'
       if (r.error?.code === '23505') return 'conflict'
       const row = check(r)
       if (!row) throw new Error('supabase: insert returned no row')
       return toExpense(row)
     },
-    async claimScans({ now, leaseMs, limit, maxAttempts, tripId, expenseId }) {
-      // 잠금은 DB 함수에서 한 번에 (for update skip locked): migrations/004_async_scan.sql
+    async claimScans({ now, leaseMs, limit, maxAttempts, dailyCap, tripId, expenseId }) {
+      // 잠금은 DB 함수에서 한 번에 (for update skip locked): migrations/004, 하루 상한은 006
       type Claimed = { id: string; trip_id: string; receipt_path: string; scan_attempts: number; scan_lock: string }
       const rows = check(
         await db.rpc('claim_receipt_scans', {
@@ -356,6 +365,7 @@ export function supabaseRepo(db: SupabaseClient): Repo {
           p_lease_seconds: Math.ceil(leaseMs / 1000),
           p_limit: limit,
           p_max_attempts: maxAttempts,
+          p_daily_cap: dailyCap,
           p_trip: tripId ?? null,
           p_expense: expenseId ?? null,
         }),
@@ -449,6 +459,14 @@ export function supabaseReceipts(db: SupabaseClient): ReceiptStore {
         throw new Error(`supabase storage: ${r.error.message}`)
       }
       return new Uint8Array(await r.data.arrayBuffer())
+    },
+    async list(folder) {
+      const out: { path: string; createdAt: Date }[] = []
+      for (let offset = 0; ; offset += 1000) {
+        const rows = check(await bucket().list(folder, { limit: 1000, offset, sortBy: { column: 'created_at', order: 'asc' } }))
+        for (const f of rows ?? []) if (f.id && f.created_at) out.push({ path: `${folder}/${f.name}`, createdAt: new Date(f.created_at) })
+        if (!rows || rows.length < 1000) return out
+      }
     },
   }
 }

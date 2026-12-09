@@ -28,7 +28,7 @@ create unique index if not exists trips_single on public.trips ((true));
 create index if not exists members_trip_idx on public.members (trip_id, position);
 create unique index if not exists members_one_admin_per_trip on public.members (trip_id) where is_admin;
 
--- 초대 토큰: 원문은 링크에만 있고 DB에는 SHA-256 해시만. 1회용, 7일 만료
+-- 초대 토큰: 원문은 링크에만 있고 DB에는 SHA-256 해시만. 1회용, 24시간 만료
 create table if not exists public.invites (
   token_hash text primary key,
   member_id uuid not null references public.members (id) on delete cascade,
@@ -50,7 +50,7 @@ create table if not exists public.sessions (
 );
 create index if not exists sessions_member_idx on public.sessions (member_id);
 
--- 관리자 로그인 시도 기록 (5회 연속 실패 → 15분 잠금 판단용)
+-- 관리자 로그인 시도 기록 (잠금 판단용. ip 컬럼과 판정 함수는 migrations/006_security.sql)
 create table if not exists public.login_attempts (
   id bigint generated always as identity primary key,
   ok boolean not null,
@@ -80,7 +80,8 @@ create table if not exists public.expenses (
 );
 create index if not exists expenses_trip_idx on public.expenses (trip_id, date, created_at);
 
--- 영수증 비동기 분석 컬럼·제약·잠금 함수는 migrations/004_async_scan.sql (새 DB도 schema.sql 다음에 migrations를 순서대로 실행)
+-- 영수증 비동기 분석 컬럼·제약·잠금 함수는 migrations/004_async_scan.sql, 로그인 잠금·사진 경로 unique·하루 분석 상한은 006
+-- (새 DB도 schema.sql 다음에 migrations를 순서대로 실행)
 
 alter table public.trips enable row level security;
 alter table public.members enable row level security;

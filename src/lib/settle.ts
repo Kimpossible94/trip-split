@@ -56,26 +56,38 @@ export function expenseSharesKrw(expense: CountedExpense, memberOrder: string[])
   return Object.fromEntries(ids.map((id, i) => [id, parts[i]]))
 }
 
-export function computeBalances(trip: Pick<Trip, 'members'>, expenses: Expense[]): Balance[] {
+/**
+ * 나머지 배분 순서: 멤버 순서 뒤에, 지출에는 남아 있지만 멤버 목록에 없는 id(멤버 삭제와 지출 저장이 엇갈린 경우)를
+ * id 순으로 붙인다. 이렇게 하면 정산이 깨지지 않고, 그 사람 몫은 '삭제된 멤버'로 드러난다
+ */
+export function settlementOrder(trip: Pick<Trip, 'members'>, expenses: Expense[]): string[] {
   const order = trip.members.map((m) => m.id)
+  const known = new Set(order)
+  const extra = new Set<string>()
+  for (const e of expenses) {
+    const ids = [e.payerId, ...e.participantIds, ...(e.split.kind === 'items' ? e.split.items.flatMap((i) => i.memberIds) : [])]
+    for (const id of ids) if (!known.has(id)) extra.add(id)
+  }
+  return [...order, ...[...extra].sort()]
+}
+
+/** 사람별 낸 돈·쓸 돈. 멤버 목록에 없는 id가 지출에 있으면 그 id도 끝에 넣는다 (settlementOrder) */
+export function computeBalances(trip: Pick<Trip, 'members'>, expenses: Expense[]): Balance[] {
+  const order = settlementOrder(trip, expenses)
   const paid: Shares = {}
   const owed: Shares = {}
-  for (const m of trip.members) {
-    paid[m.id] = 0
-    owed[m.id] = 0
+  for (const id of order) {
+    paid[id] = 0
+    owed[id] = 0
   }
   // 금액이 아직 없는 지출(사진만 올리고 분석 전·확인 필요)은 정산에서 뺀다
   for (const e of expenses.filter(isCounted)) {
-    if (!(e.payerId in paid)) throw new Error(`unknown payer: ${e.payerId}`)
     paid[e.payerId] += expenseKrw(e)
     for (const [id, v] of Object.entries(expenseSharesKrw(e, order))) owed[id] += v
   }
-  return trip.members.map((m) => ({
-    memberId: m.id,
-    paidKrw: paid[m.id],
-    owedKrw: owed[m.id],
-    balanceKrw: paid[m.id] - owed[m.id],
-  }))
+  return order
+    .filter((id, i) => i < trip.members.length || paid[id] !== 0 || owed[id] !== 0)
+    .map((id) => ({ memberId: id, paidKrw: paid[id], owedKrw: owed[id], balanceKrw: paid[id] - owed[id] }))
 }
 
 const MAX_EXACT = 16

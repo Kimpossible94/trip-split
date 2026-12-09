@@ -44,6 +44,9 @@ export function readServerConfig(env: Record<string, string | undefined>): Serve
   if (key.startsWith('sb_publishable_') || jwtRole(key) === 'anon')
     throw new Error('SUPABASE_SERVICE_ROLE_KEY에 브라우저용(publishable/anon) 키가 들어 있어요. secret 키(sb_secret_...) 또는 service_role 키를 넣어 주세요')
 
+  // 이미 설정해 둔 비밀번호를 막지는 않고 경고만 (로그인은 IP별 5회/15분으로 잠긴다)
+  if (env.ADMIN_PASSWORD!.length < 12) console.warn('ADMIN_PASSWORD가 12자 미만이에요. 더 긴 비밀번호를 권장해요')
+
   const sessionSecret = env.SESSION_SECRET!
   if (sessionSecret.length < 32) throw new Error('SESSION_SECRET은 32자 이상이어야 해요')
   const cronSecret = env.CRON_SECRET?.trim() || null

@@ -1,7 +1,7 @@
 // 테스트용 메모리 구현. Supabase 구현과 같은 규칙(지출·멤버 접근은 tripId 범위)을 따른다.
 import type { ReceiptScan, ScanResult } from '../src/lib/receipt.js'
 import type { Member } from '../src/lib/types.js'
-import { inviteStatus, type SessionKind } from './auth.js'
+import { inviteStatus, loginLockedUntil, type LoginAttempt, type SessionKind } from './auth.js'
 import type { Deps, ReceiptStore, Repo, ScanError, ScanWrite, StoredExpense } from './ports.js'
 
 interface MemberRow extends Member {
@@ -40,7 +40,10 @@ export function memoryDeps() {
   const members = new Map<string, MemberRow>()
   const invites = new Map<string, InviteRow>()
   const sessions = new Map<string, SessionRow>()
-  const attempts: { ok: boolean; at: Date }[] = []
+  const attempts: (LoginAttempt & { id: string })[] = []
+  /** 방·일본 날짜별 분석 시도 수 */
+  const scanUsage = new Map<string, number>()
+  const fileTimes = new Map<string, Date>()
   const expenses = new Map<string, ExpenseRow>()
   const files = new Map<string, Uint8Array>()
   let seq = 0
@@ -56,6 +59,9 @@ export function memoryDeps() {
   const background: Promise<unknown>[] = []
 
   const clone = <T>(v: T): T => structuredClone(v)
+  /** 사진 경로는 지출 하나에만 (DB의 unique index) */
+  const pathTaken = (e: StoredExpense) =>
+    !!e.receiptPath && [...expenses.values()].some((x) => x.id !== e.id && x.receiptPath === e.receiptPath)
   const strip = (e: ExpenseRow): StoredExpense => {
     const out: Partial<ExpenseRow> = clone(e)
     for (const k of ['tripId', 'updatedAt', 'scanAttempts', 'scanNextAt', 'scanLock', 'scanLockedUntil'] as const) delete out[k]
@@ -130,6 +136,7 @@ export function memoryDeps() {
     async deleteMember(tripId, memberId) {
       const m = members.get(memberId)
       if (!m || m.tripId !== tripId) return false
+      if ([...expenses.values()].some((e) => e.payerId === memberId)) return 'in_use'
       members.delete(memberId)
       for (const [k, i] of invites) if (i.memberId === memberId) invites.delete(k)
       for (const [k, s] of sessions) if (s.memberId === memberId) sessions.delete(k)
@@ -179,11 +186,17 @@ export function memoryDeps() {
       for (const s of sessions.values()) if (s.memberId === memberId && !s.revokedAt) s.revokedAt = now
     },
 
-    async recentLoginAttempts(limit) {
-      return [...attempts].sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, limit)
+    // 판정과 기록 사이에 await가 없으므로 동시에 불려도 원자적이다 (DB는 advisory lock)
+    async beginLogin(ip, now) {
+      const until = loginLockedUntil(attempts, ip, now)
+      if (until) return { lockedUntil: until }
+      const id = String(++seq)
+      attempts.push({ id, ip, ok: false, at: now })
+      return { attemptId: id }
     },
-    async recordLoginAttempt(ok, at) {
-      attempts.push({ ok, at })
+    async markLoginOk(attemptId) {
+      const a = attempts.find((x) => x.id === attemptId)
+      if (a) a.ok = true
     },
 
     async listExpenses(tripId) {
@@ -196,6 +209,7 @@ export function memoryDeps() {
     async updateExpense(tripId, e, scan) {
       const cur = expenses.get(e.id)
       if (!cur || cur.tripId !== tripId) return null
+      if (pathTaken(e)) return 'path_taken'
       const next: ExpenseRow = {
         ...clone(e),
         ...applyScanWrite(cur, scan),
@@ -208,11 +222,13 @@ export function memoryDeps() {
     },
     async insertExpense(tripId, e, scan) {
       if (expenses.has(e.id)) return 'conflict'
+      if (pathTaken(e)) return 'path_taken'
       expenses.set(e.id, { ...clone(e), ...applyScanWrite(undefined, scan), tripId, updatedAt: ++seq })
       return strip(expenses.get(e.id)!)
     },
 
-    async claimScans({ now, leaseMs, limit, maxAttempts, tripId, expenseId }) {
+    async claimScans({ now, leaseMs, limit, maxAttempts, dailyCap, tripId, expenseId }) {
+      const day = (trip: string) => `${trip}:${new Date(now.getTime() + 9 * 3600_000).toISOString().slice(0, 10)}`
       const t = now.getTime()
       // 잠금이 만료됐는데 시도를 다 쓴 것은 확인 필요로
       for (const e of expenses.values())
@@ -226,7 +242,8 @@ export function memoryDeps() {
             ((e.scanStatus === 'pending' && e.scanNextAt!.getTime() <= t) ||
               (e.scanStatus === 'scanning' && e.scanLockedUntil!.getTime() < t)) &&
             (!tripId || e.tripId === tripId) &&
-            (!expenseId || e.id === expenseId),
+            (!expenseId || e.id === expenseId) &&
+            (scanUsage.get(day(e.tripId)) ?? 0) < dailyCap,
         )
         .sort((a, b) => (a.scanNextAt?.getTime() ?? 0) - (b.scanNextAt?.getTime() ?? 0))
         .slice(0, limit)
@@ -235,6 +252,7 @@ export function memoryDeps() {
         e.scanAttempts += 1
         e.scanLock = `lock-${++seq}`
         e.scanLockedUntil = new Date(t + leaseMs)
+        scanUsage.set(day(e.tripId), (scanUsage.get(day(e.tripId)) ?? 0) + 1)
         return { expenseId: e.id, tripId: e.tripId, receiptPath: e.receiptPath!, attempts: e.scanAttempts, lock: e.scanLock }
       })
     },
@@ -278,6 +296,7 @@ export function memoryDeps() {
   const receipts: ReceiptStore = {
     async upload(path, bytes) {
       files.set(path, bytes)
+      fileTimes.set(path, new Date(clock))
     },
     async signedUrls(paths) {
       return Object.fromEntries(paths.filter((p) => files.has(p)).map((p) => [p, `https://signed.test/${p}?token=x`]))
@@ -287,6 +306,11 @@ export function memoryDeps() {
     },
     async download(path) {
       return files.get(path) ?? null
+    },
+    async list(folder) {
+      return [...files.keys()]
+        .filter((p) => p.startsWith(`${folder}/`))
+        .map((p) => ({ path: p, createdAt: fileTimes.get(p) ?? new Date(clock) }))
     },
   }
 
@@ -319,6 +343,8 @@ export function memoryDeps() {
     async flush() {
       while (background.length) await Promise.all(background.splice(0))
     },
+    attempts,
+    scanUsage,
     /** 테스트에서 내부 상태 확인용 */
     expenseRow: (id: string) => expenses.get(id),
   }
