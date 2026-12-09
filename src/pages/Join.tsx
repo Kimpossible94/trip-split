@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../api'
 import { Button, Card, Loading, Page, TopBar } from '../components/ui'
 import { isIosSafariBrowser } from '../hooks'
+import { IN_APP_LABEL, detectInApp, externalOpenUrl, isIos, type InAppKind } from '../lib/inapp'
 
 // StrictMode에서 effect가 두 번 돌아도 1회용 토큰을 한 번만 쓰도록
 const pending = new Map<string, Promise<{ tripId: string }>>()
@@ -19,11 +20,14 @@ function redeemOnce(token: string) {
 export default function Join() {
   const nav = useNavigate()
   const [token] = useState(() => location.hash.slice(1))
+  // 카카오톡·라인·인스타 등 앱 안의 브라우저: 여기서 입장하면 로그인이 그 앱 안에만 남고 1회용 링크가 사라진다
+  const [inApp] = useState(() => detectInApp(navigator.userAgent))
   const [state, setState] = useState<
     { kind: 'loading' } | { kind: 'ios'; tripId: string } | { kind: 'error'; message: string; tripId?: string }
   >(() => (token ? { kind: 'loading' } : { kind: 'error', message: '초대 링크가 올바르지 않아요' }))
 
   useEffect(() => {
+    if (inApp) return
     // 주소창·방문 기록에서 토큰을 지운다
     history.replaceState(null, '', '/join')
     if (!token) return
@@ -38,8 +42,9 @@ export default function Join() {
         const s = await api.session().catch(() => null)
         setState({ kind: 'error', message: e.message, tripId: s?.member?.tripId })
       })
-  }, [token, nav])
+  }, [token, nav, inApp])
 
+  if (inApp && token) return <OpenExternally kind={inApp} />
   if (state.kind === 'loading') return <Loading />
 
   if (state.kind === 'ios') {
@@ -85,6 +90,68 @@ export default function Join() {
             처음 화면으로
           </Link>
         )}
+      </main>
+    </Page>
+  )
+}
+
+/** 인앱 브라우저: 초대를 쓰지 않고 외부 브라우저(iOS Safari, Android Chrome)로 보낸다 */
+function OpenExternally({ kind }: { kind: InAppKind }) {
+  // 토큰이 들어 있는 지금 주소 그대로 넘긴다 (앱 메뉴의 '다른 브라우저로 열기'도 이 주소를 쓴다)
+  const [href] = useState(() => location.href)
+  const [copied, setCopied] = useState(false)
+  const target = externalOpenUrl(kind, href)
+  const ios = isIos(navigator.userAgent)
+  const browserName = ios ? 'Safari' : 'Chrome'
+
+  // 열 수 있는 앱(카카오톡·라인)이면 한 번 자동으로 시도
+  useEffect(() => {
+    if (target) location.href = target
+  }, [target])
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(href)
+      setCopied(true)
+    } catch {
+      setCopied(false)
+      prompt('이 링크를 길게 눌러 복사하세요', href)
+    }
+  }
+
+  return (
+    <Page>
+      <TopBar title="브라우저에서 열어 주세요" />
+      <main className="space-y-4 p-4">
+        <Card className="space-y-3">
+          <p className="font-semibold">
+            {IN_APP_LABEL[kind]} 안에서는 입장할 수 없어요
+          </p>
+          <p className="text-sm text-slate-700">
+            여기서 입장하면 로그인이 {IN_APP_LABEL[kind]} 안에만 남아요. 초대 링크는 한 번만 쓸 수 있으니{' '}
+            <b>{browserName}</b>에서 열어 주세요.
+          </p>
+          {target && (
+            <Button className="w-full" onClick={() => (location.href = target)}>
+              {browserName}(으)로 열기
+            </Button>
+          )}
+          <ol className="list-decimal space-y-1 pl-5 text-sm text-slate-700">
+            {ios ? (
+              <li>
+                오른쪽 아래(또는 위) <b>⋯ / 공유</b> 메뉴 → <b>Safari로 열기</b> (또는 &ldquo;다른 브라우저로 열기&rdquo;)
+              </li>
+            ) : (
+              <li>
+                오른쪽 위 <b>⋮</b> 메뉴 → <b>다른 브라우저로 열기</b> → <b>Chrome</b>
+              </li>
+            )}
+            <li>메뉴가 없으면 아래 버튼으로 링크를 복사해 {browserName} 주소창에 붙여 넣으세요</li>
+          </ol>
+          <Button variant="outline" className="w-full" onClick={copy}>
+            {copied ? '복사했어요' : '링크 복사'}
+          </Button>
+        </Card>
       </main>
     </Page>
   )

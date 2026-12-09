@@ -6,7 +6,7 @@ import { useTrip } from './tripCtx'
 
 export default function Settle() {
   const { trip, expenses, me } = useTrip()
-  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
+  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '삭제된 멤버'
   // 엔화 병기용: 가장 최근 엔화 지출의 환율 (정산 자체는 지출마다 저장된 환율로 이미 원화 환산됨)
   const refRate = referenceRate(expenses)
   const jpy = (krw: number) => (refRate ? `≈ ${formatMoney(krwToJpyApprox(krw, refRate), 'JPY')}` : '')

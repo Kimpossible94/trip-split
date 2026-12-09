@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom'
 import InstallHint from '../components/InstallHint'
 import { Card } from '../components/ui'
 import { formatMoney } from '../lib/money'
-import { expenseSharesKrw } from '../lib/settle'
+import { expenseSharesKrw, settlementOrder } from '../lib/settle'
 import { expenseShares } from '../lib/split'
 import { isCounted, type Expense } from '../lib/types'
 import { useTrip } from './tripCtx'
@@ -15,8 +15,8 @@ function dateLabel(d: string) {
 
 export default function ExpenseList() {
   const { trip, expenses, me } = useTrip()
-  const order = trip.members.map((m) => m.id)
-  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
+  const order = settlementOrder(trip, expenses)
+  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '삭제된 멤버'
 
   const sorted = [...expenses].sort((a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt))
   const byDate = new Map<string, typeof sorted>()
