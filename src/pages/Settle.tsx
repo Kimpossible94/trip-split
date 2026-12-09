@@ -1,31 +1,17 @@
-import { useState } from 'react'
-import { api } from '../api'
-import { Button, Card, TopBar, inputCls } from '../components/ui'
-import { formatMoney, formatRate, krwToJpyApprox, parseRate } from '../lib/money'
-import { computeBalances, minTransfers } from '../lib/settle'
+import { Card, TopBar } from '../components/ui'
+import { formatMoney, formatRate, krwToJpyApprox } from '../lib/money'
+import { computeBalances, minTransfers, referenceRate } from '../lib/settle'
 import { useTrip } from './tripCtx'
 
 export default function Settle() {
-  const { trip, expenses, me, setTrip } = useTrip()
-  const [rate, setRate] = useState(formatRate(trip.krwPerJpyE4))
-  const [saving, setSaving] = useState(false)
+  const { trip, expenses, me } = useTrip()
   const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
-  const jpy = (krw: number) => `≈ ${formatMoney(krwToJpyApprox(krw, trip.krwPerJpyE4), 'JPY')}`
+  // 엔화 병기용: 가장 최근 엔화 지출의 환율 (정산 자체는 지출마다 저장된 환율로 이미 원화 환산됨)
+  const refRate = referenceRate(expenses)
+  const jpy = (krw: number) => (refRate ? `≈ ${formatMoney(krwToJpyApprox(krw, refRate), 'JPY')}` : '')
 
   const balances = computeBalances(trip, expenses)
   const transfers = minTransfers(balances)
-  const rateE4 = parseRate(rate)
-  const rateChanged = rateE4 !== null && rateE4 !== trip.krwPerJpyE4
-
-  async function saveRate() {
-    if (!rateE4) return
-    setSaving(true)
-    try {
-      setTrip(await api.updateRate(trip.id, rateE4))
-    } finally {
-      setSaving(false)
-    }
-  }
 
   return (
     <>
@@ -93,19 +79,10 @@ export default function Settle() {
           <p className="mt-2 text-xs text-slate-400">단위: 원. 차액 +는 받을 돈, −는 보낼 돈.</p>
         </Card>
 
-        <Card className="space-y-2">
-          <p className="text-sm font-medium text-slate-600">환율</p>
-          <div className="flex items-center gap-2">
-            <span className="shrink-0 text-slate-600">1엔 =</span>
-            <input className={inputCls} inputMode="decimal" value={rate} onChange={(e) => setRate(e.target.value)} />
-            <span className="shrink-0 text-slate-600">원</span>
-            <Button className="shrink-0 px-3 py-2.5 text-sm" disabled={!rateChanged || saving} onClick={saveRate}>
-              저장
-            </Button>
-          </div>
-          {rateE4 === null && <p className="text-xs text-amber-700">숫자로 입력해 주세요 (소수점 4자리까지)</p>}
-          <p className="text-xs text-slate-400">엔화 지출은 이 환율로 원화로 바꿔 정산해요. 바꾸면 모든 멤버에게 적용돼요.</p>
-        </Card>
+        <p className="px-1 text-xs text-slate-400">
+          엔화 지출은 지출마다 저장된 환율로 원화로 바꿔 정산해요.
+          {refRate && ` 엔화 표시(≈)는 최근 환율 1엔 = ${formatRate(refRate)}원 기준 참고값이에요.`}
+        </p>
       </main>
     </>
   )

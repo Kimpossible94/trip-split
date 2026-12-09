@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { computeBalances, expenseSharesKrw, minTransfers } from './settle'
+import { computeBalances, expenseKrw, expenseSharesKrw, minTransfers, referenceRate } from './settle'
 import type { Expense, Trip } from './types'
 
 const trip: Trip = {
   id: 't',
   name: '도쿄',
-  krwPerJpyE4: 91234, // 1엔 = 9.1234원
   members: ['a', 'b', 'c', 'd'].map((id) => ({ id, name: id.toUpperCase() })),
 }
 let n = 0
+const order = trip.members.map((m) => m.id)
 const exp = (p: Partial<Expense>): Expense => ({
   id: `e${n++}`,
   payerId: 'a',
@@ -16,6 +16,7 @@ const exp = (p: Partial<Expense>): Expense => ({
   date: '2026-12-18',
   amount: 0,
   currency: 'JPY',
+  krwPerJpyE4: 91234, // 1엔 = 9.1234원
   participantIds: ['a', 'b', 'c', 'd'],
   split: { kind: 'equal' },
   createdAt: '',
@@ -38,11 +39,42 @@ function applyTransfers(o: Record<string, number>, ts: ReturnType<typeof minTran
 describe('expenseSharesKrw', () => {
   it('엔화: 원화 총액을 먼저 구하고 몫의 합 = 원화 총액', () => {
     const e = exp({ amount: 1001 })
-    const s = expenseSharesKrw(e, trip)
+    const s = expenseSharesKrw(e, order)
     expect(sum(Object.values(s))).toBe(9133) // 1001 * 9.1234 = 9132.52 → 9133
   })
   it('원화 지출은 그대로', () => {
-    expect(expenseSharesKrw(exp({ amount: 10001, currency: 'KRW' }), trip)).toEqual({ a: 2501, b: 2500, c: 2500, d: 2500 })
+    expect(expenseSharesKrw(exp({ amount: 10001, currency: 'KRW', krwPerJpyE4: undefined }), order)).toEqual({ a: 2501, b: 2500, c: 2500, d: 2500 })
+  })
+})
+
+describe('지출별 환율', () => {
+  it('지출마다 자기 환율로 환산한다', () => {
+    expect(expenseKrw(exp({ amount: 1000, krwPerJpyE4: 82016 }))).toBe(8202) // 8201.6
+    expect(expenseKrw(exp({ amount: 1000, krwPerJpyE4: 95000 }))).toBe(9500)
+  })
+  it('엔화 지출에 환율이 없으면 거부, 원화는 환율 없이 그대로', () => {
+    expect(() => expenseKrw(exp({ amount: 1000, krwPerJpyE4: undefined }))).toThrow()
+    expect(expenseKrw(exp({ amount: 1000, currency: 'KRW', krwPerJpyE4: undefined }))).toBe(1000)
+  })
+  it('환율이 다른 엔화 지출이 섞여도 차액 합 = 0', () => {
+    const b = computeBalances(trip, [
+      exp({ payerId: 'a', amount: 10000, krwPerJpyE4: 90000 }),
+      exp({ payerId: 'b', amount: 10000, krwPerJpyE4: 82016 }),
+      exp({ payerId: 'c', amount: 777, krwPerJpyE4: 91234, participantIds: ['a', 'd'] }),
+    ])
+    expect(sum(b.map((x) => x.balanceKrw))).toBe(0)
+    expect(b.map((x) => x.paidKrw)).toEqual([90000, 82016, 7089, 0]) // 777 * 9.1234 = 7088.88
+  })
+  it('referenceRate: 가장 최근 엔화 지출의 환율', () => {
+    expect(referenceRate([])).toBeNull()
+    expect(
+      referenceRate([
+        exp({ date: '2026-12-19', createdAt: '2', krwPerJpyE4: 80000 }),
+        exp({ date: '2026-12-19', createdAt: '1', krwPerJpyE4: 70000 }),
+        exp({ date: '2026-12-20', currency: 'KRW', krwPerJpyE4: undefined }),
+        exp({ date: '2026-12-18', krwPerJpyE4: 90000 }),
+      ]),
+    ).toBe(80000)
   })
 })
 
@@ -50,7 +82,7 @@ describe('computeBalances', () => {
   it('엔·원 혼합 지출: 차액 합 = 0, 낸 돈 합 = 쓴 돈 합', () => {
     const expenses = [
       exp({ payerId: 'a', amount: 12345 }),
-      exp({ payerId: 'b', amount: 98765, currency: 'KRW', participantIds: ['a', 'b', 'c'] }),
+      exp({ payerId: 'b', amount: 98765, currency: 'KRW', krwPerJpyE4: undefined, participantIds: ['a', 'b', 'c'] }),
       exp({ payerId: 'c', amount: 3333, participantIds: ['d'] }),
       exp({
         payerId: 'd',

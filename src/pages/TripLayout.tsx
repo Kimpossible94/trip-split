@@ -1,53 +1,41 @@
-import { Link, NavLink, Outlet, useLocation, useParams } from 'react-router-dom'
-import { Button, Card, Loading, Page, TopBar } from '../components/ui'
-import { useMe, useTripData } from '../hooks'
+import { Link, NavLink, Navigate, Outlet, useLocation, useParams } from 'react-router-dom'
+import { Button, Loading, Page, TopBar } from '../components/ui'
+import { useTripData } from '../hooks'
 import type { TripCtx } from './tripCtx'
 
 export default function TripLayout() {
   const { tripId = '' } = useParams()
-  const { trip, expenses, reload, setTrip } = useTripData(tripId)
-  const [me, setMe] = useMe(tripId)
+  const { data, error, reload } = useTripData(tripId)
   const { pathname } = useLocation()
 
-  if (trip === undefined) return <Loading />
-  if (trip === null) {
+  // 세션이 없거나 끊겼으면(재발급 등) 첫 화면(로그인)으로
+  if (error?.status === 401) return <Navigate to="/" replace />
+  if (error) {
     return (
       <Page>
         <TopBar title="trip-split" />
-        <main className="p-6 text-center text-slate-600">
-          <p>여행방을 찾을 수 없어요. 초대 링크를 다시 확인해 주세요.</p>
-          <Link to="/" className="mt-4 inline-block text-teal-700 underline">
-            새 여행방 만들기
-          </Link>
+        <main className="space-y-4 p-6 text-center text-slate-600">
+          <p>{error.status === 404 ? '여행방을 찾을 수 없어요.' : error.message}</p>
+          {error.status === 404 ? (
+            <Link to="/" className="inline-block text-teal-700 underline">
+              처음 화면으로
+            </Link>
+          ) : (
+            <Button variant="outline" onClick={reload}>
+              다시 시도
+            </Button>
+          )}
         </main>
       </Page>
     )
   }
+  if (!data) return <Loading />
 
-  const meValid = me && trip.members.some((m) => m.id === me)
-  if (!meValid) {
-    return (
-      <Page>
-        <TopBar title={trip.name} />
-        <main className="space-y-4 p-4">
-          <Card>
-            <p className="mb-4 text-lg font-semibold">누구세요?</p>
-            <div className="grid grid-cols-2 gap-2">
-              {trip.members.map((m) => (
-                <Button key={m.id} variant="outline" onClick={() => setMe(m.id)}>
-                  {m.name}
-                </Button>
-              ))}
-            </div>
-            <p className="mt-4 text-xs text-slate-500">이 폰에서는 다음부터 자동으로 이 이름으로 들어와요.</p>
-          </Card>
-        </main>
-      </Page>
-    )
-  }
-
+  const { session, trip, expenses } = data
+  const me = session.member?.tripId === trip.id ? session.member.memberId : null
   const showTabs = !/\/(new|e\/)/.test(pathname)
-  const ctx: TripCtx = { trip, expenses, me, setMe, reload, setTrip }
+  const ctx: TripCtx = { trip, expenses, session, me, reload }
+
   return (
     <Page>
       <div className={showTabs ? 'flex-1 pb-20' : 'flex-1'}>

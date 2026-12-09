@@ -1,27 +1,111 @@
 /**
- * 화면이 쓰는 데이터 계층. 지금은 목(localStorage) 구현이고,
- * ③ 단계에서 같은 시그니처로 /api 호출로 바꾼다.
+ * 화면이 쓰는 데이터 계층. 모든 읽기·쓰기는 /api를 거친다 (브라우저 → Supabase 직접 접근 없음).
+ * 인증은 httpOnly 쿠키라 JS에서 토큰을 다루지 않는다.
  */
 import type { ScanResult } from '../lib/receipt'
-import type { Expense, Trip } from '../lib/types'
-import * as mock from './mock'
+import type { Expense, Member, Trip } from '../lib/types'
+import { mockScanReceipt } from './mockScan'
 
-export interface NewTrip {
+export class ApiError extends Error {
+  readonly status: number
+  readonly body: Record<string, unknown> | null
+  constructor(status: number, message: string, body: Record<string, unknown> | null = null) {
+    super(message)
+    this.status = status
+    this.body = body
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown, contentType = 'application/json'): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(`/api${path}`, {
+      method,
+      credentials: 'same-origin',
+      headers: body === undefined ? undefined : { 'content-type': contentType },
+      body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
+    })
+  } catch {
+    throw new ApiError(0, '인터넷 연결을 확인해 주세요')
+  }
+  if (res.status === 204) return undefined as T
+  const data = await res.json().catch(() => null)
+  if (!res.ok) throw new ApiError(res.status, data?.error ?? `요청에 실패했어요 (${res.status})`, data)
+  return data as T
+}
+
+export interface Session {
+  admin: boolean
+  member: { tripId: string; memberId: string; name: string } | null
+}
+
+export interface TripSummary {
+  id: string
   name: string
-  memberNames: string[]
-  krwPerJpyE4: number
+  memberCount: number
 }
 
-export interface Api {
-  createTrip(input: NewTrip): Promise<Trip>
-  getTrip(tripId: string): Promise<Trip | null>
-  updateRate(tripId: string, krwPerJpyE4: number): Promise<Trip>
-  listExpenses(tripId: string): Promise<Expense[]>
-  saveExpense(tripId: string, expense: Expense): Promise<Expense>
-  deleteExpense(tripId: string, expenseId: string): Promise<void>
-  /** 영수증 사진을 올리고 첨부 URL을 받는다 */
-  uploadReceipt(tripId: string, file: Blob): Promise<string>
-  scanReceipt(tripId: string, file: Blob): Promise<ScanResult>
+export interface MemberStatus extends Member {
+  inviteExpiresAt: string | null
+  activeSessions: number
 }
 
-export const api: Api = mock
+export interface Invite {
+  token: string
+  expiresAt: string
+}
+
+export interface RateInfo {
+  krwPerJpyE4: number | null
+  source: 'api' | 'last' | null
+  date: string | null
+}
+
+const t = (tripId: string) => `/trips/${encodeURIComponent(tripId)}`
+const id = encodeURIComponent
+
+export const api = {
+  session: () => request<Session>('GET', '/session'),
+  adminLogin: (password: string) => request<{ admin: true }>('POST', '/admin/login', { password }),
+  logout: () => request<void>('POST', '/logout'),
+  redeemInvite: (token: string) => request<{ tripId: string; memberId: string }>('POST', '/invites/redeem', { token }),
+
+  // 관리자
+  listTrips: () => request<TripSummary[]>('GET', '/trips'),
+  createTrip: (name: string) => request<Trip>('POST', '/trips', { name }),
+  memberStatuses: (tripId: string) => request<MemberStatus[]>('GET', `${t(tripId)}/members`),
+  addMember: (tripId: string, name: string) =>
+    request<{ member: Member } & Invite>('POST', `${t(tripId)}/members`, { name }),
+  reissueInvite: (tripId: string, memberId: string) =>
+    request<Invite>('POST', `${t(tripId)}/members/${id(memberId)}/invite`),
+  deleteMember: (tripId: string, memberId: string) => request<void>('DELETE', `${t(tripId)}/members/${id(memberId)}`),
+
+  // 여행방 (관리자 또는 멤버)
+  getTrip: (tripId: string) => request<Trip>('GET', t(tripId)),
+  getRate: (tripId: string) => request<RateInfo>('GET', `${t(tripId)}/rate`),
+  listExpenses: (tripId: string) => request<Expense[]>('GET', `${t(tripId)}/expenses`),
+
+  saveExpense(tripId: string, expense: Expense): Promise<Expense> {
+    const body: Partial<Expense> = { ...expense }
+    delete body.receiptUrl
+    return request<Expense>('PUT', `${t(tripId)}/expenses/${id(expense.id)}`, body)
+  },
+
+  deleteExpense: (tripId: string, expenseId: string) => request<void>('DELETE', `${t(tripId)}/expenses/${id(expenseId)}`),
+
+  /** JPEG(이미 줄인 것)를 올리고 저장 경로와 서명 URL을 받는다 */
+  uploadReceipt: (tripId: string, jpeg: Blob) =>
+    request<{ path: string; url: string }>('POST', `${t(tripId)}/receipts`, jpeg, 'image/jpeg'),
+
+  /** ④ 단계 전까지는 목 */
+  scanReceipt: (_tripId: string, file: Blob): Promise<ScanResult> => mockScanReceipt(file),
+}
+
+export const inviteUrl = (token: string) => `${location.origin}/join#${token}`
+
+/** 붙여넣은 초대 링크(또는 토큰만)에서 토큰을 꺼낸다 */
+export function tokenFromInput(input: string): string | null {
+  const s = input.trim()
+  const m = /#([A-Za-z0-9_-]{43})\s*$/.exec(s) ?? /^([A-Za-z0-9_-]{43})$/.exec(s)
+  return m ? m[1] : null
+}

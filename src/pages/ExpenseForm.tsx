@@ -1,9 +1,10 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api'
 import { Button, Card, Chip, Field, Segmented, TopBar, inputCls } from '../components/ui'
 import { newId } from '../lib/id'
-import { formatMoney } from '../lib/money'
+import { resizeToJpeg } from '../lib/image'
+import { formatMoney, formatRate, parseRate, toKrw } from '../lib/money'
 import { SCAN_FAIL_MESSAGE, scanToDraft } from '../lib/receipt'
 import { expenseShares } from '../lib/split'
 import type { Currency, Expense, ExpenseItem, Shares } from '../lib/types'
@@ -29,16 +30,20 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   const allIds = trip.members.map((m) => m.id)
   const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
 
-  const [payerId, setPayerId] = useState(initial?.payerId ?? me)
+  const [payerId, setPayerId] = useState(initial?.payerId ?? me ?? allIds[0] ?? '')
   const [store, setStore] = useState(initial?.store ?? '')
   const [date, setDate] = useState(initial?.date ?? today())
   const [amount, setAmount] = useState(initial ? String(initial.amount) : '')
   const [currency, setCurrency] = useState<Currency>(initial?.currency ?? 'JPY')
+  const [rate, setRate] = useState(initial?.krwPerJpyE4 ? formatRate(initial.krwPerJpyE4) : '')
+  const [rateNote, setRateNote] = useState(initial?.krwPerJpyE4 ? '이 지출에 저장된 환율' : '')
+  const rateRequested = useRef(false)
   const [participants, setParticipants] = useState<string[]>(initial?.participantIds ?? allIds)
   const [mode, setMode] = useState<'equal' | 'items'>(initial?.split.kind ?? 'equal')
   const [items, setItems] = useState<ItemDraft[]>(
     initial?.split.kind === 'items' ? initial.split.items.map((i) => ({ ...i, amount: String(i.amount) })) : [],
   )
+  const [receiptPath, setReceiptPath] = useState(initial?.receiptPath)
   const [receiptUrl, setReceiptUrl] = useState(initial?.receiptUrl)
   const [scanState, setScanState] = useState<'idle' | 'scanning' | 'done' | 'failed'>('idle')
   const [scanMsg, setScanMsg] = useState('')
@@ -50,11 +55,26 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
     if (!file) return
     setScanState('scanning')
     setScanMsg('')
-    const [url, result] = await Promise.all([
-      api.uploadReceipt(trip.id, file),
+    let jpeg: Blob
+    try {
+      jpeg = await resizeToJpeg(file)
+    } catch {
+      setScanState('failed')
+      setScanMsg('사진을 열지 못했어요. 다른 사진을 고르거나 직접 입력해 주세요.')
+      return
+    }
+    const [upload, result] = await Promise.all([
+      api.uploadReceipt(trip.id, jpeg).catch((e: Error) => e),
+      // 목 인식은 파일 이름으로 실패를 흉내 내서 원본 File을 넘긴다 (④에서 jpeg로 교체)
       api.scanReceipt(trip.id, file).catch(() => ({ ok: false as const, reason: 'network' as const })),
     ])
-    setReceiptUrl(url)
+    if (upload instanceof Error) {
+      setScanState('failed')
+      setScanMsg(`사진을 올리지 못했어요: ${upload.message}`)
+      return
+    }
+    setReceiptPath(upload.path)
+    setReceiptUrl(upload.url)
     if (!result.ok) {
       setScanState('failed')
       setScanMsg(SCAN_FAIL_MESSAGE[result.reason])
@@ -74,6 +94,23 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
     )
   }
 
+  // 엔화인데 환율이 비어 있으면 서버에 물어 미리 채운다 (환율 API → 이 방의 마지막 환율). 직접 고칠 수 있다
+  useEffect(() => {
+    if (currency !== 'JPY' || rate || rateRequested.current) return
+    rateRequested.current = true
+    api
+      .getRate(trip.id)
+      .then((r) => {
+        if (!r.krwPerJpyE4) {
+          setRateNote('환율을 가져오지 못했어요. 직접 입력해 주세요')
+          return
+        }
+        setRate((cur) => cur || formatRate(r.krwPerJpyE4!))
+        setRateNote(r.source === 'api' ? `${r.date} 기준 환율 (ECB, Frankfurter)` : '이 여행방에서 마지막으로 쓴 환율')
+      })
+      .catch(() => setRateNote('환율을 가져오지 못했어요. 직접 입력해 주세요'))
+  }, [currency, rate, trip.id])
+
   const toggle = (list: string[], id: string) =>
     list.includes(id) ? list.filter((x) => x !== id) : allIds.filter((x) => x === id || list.includes(x))
 
@@ -82,10 +119,13 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
 
   // ---- 검증 + 미리보기 (순수 함수 그대로 사용)
   const amountN = toInt(amount)
+  const rateE4 = currency === 'JPY' ? parseRate(rate) : null
   const itemNs = items.map((i) => toInt(i.amount))
   const itemSum = itemNs.reduce((a, b) => a + (Number.isNaN(b) ? 0 : b), 0)
   let error: string | null = null
-  if (Number.isNaN(amountN)) error = '금액을 입력해 주세요'
+  if (!payerId) error = '먼저 멤버를 초대해 주세요'
+  else if (Number.isNaN(amountN)) error = '금액을 입력해 주세요'
+  else if (currency === 'JPY' && !rateE4) error = '환율을 입력해 주세요 (예: 9.12)'
   else if (participants.length === 0) error = '참여자를 1명 이상 골라 주세요'
   else if (mode === 'items') {
     if (items.length === 0) error = '품목을 추가해 주세요'
@@ -103,12 +143,13 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
       date,
       amount: amountN,
       currency,
+      ...(rateE4 ? { krwPerJpyE4: rateE4 } : {}),
       participantIds: participants,
       split:
         mode === 'items'
           ? { kind: 'items', items: items.map((i, k) => ({ ...i, name: i.name.trim(), amount: itemNs[k] })) }
           : { kind: 'equal' },
-      receiptUrl,
+      receiptPath,
       createdAt: initial?.createdAt ?? new Date().toISOString(),
     }
     try {
@@ -126,6 +167,8 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
       await api.saveExpense(trip.id, draft)
       reload()
       nav(`/t/${trip.id}`)
+    } catch (e) {
+      alert((e as Error).message)
     } finally {
       setSaving(false)
     }
@@ -133,9 +176,13 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
 
   async function remove() {
     if (!initial || !confirm('이 지출을 삭제할까요?')) return
-    await api.deleteExpense(trip.id, initial.id)
-    reload()
-    nav(`/t/${trip.id}`)
+    try {
+      await api.deleteExpense(trip.id, initial.id)
+      reload()
+      nav(`/t/${trip.id}`)
+    } catch (e) {
+      alert((e as Error).message)
+    }
   }
 
   const diff = Number.isNaN(amountN) ? 0 : amountN - itemSum
@@ -228,6 +275,31 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
               </div>
             </div>
           </Field>
+          {currency === 'JPY' && (
+            <Field
+              label="환율"
+              hint={
+                <>
+                  {rateNote}
+                  {rateE4 && !Number.isNaN(amountN) && ` · 원화 약 ${formatMoney(toKrw(amountN, 'JPY', rateE4), 'KRW')}`}
+                  <br />
+                  카드 명세서 환율과 다르면 고쳐 주세요.
+                </>
+              }
+            >
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-slate-600">1엔 =</span>
+                <input
+                  className={inputCls}
+                  inputMode="decimal"
+                  value={rate}
+                  placeholder="9.12"
+                  onChange={(e) => setRate(e.target.value.replace(/[^\d.]/g, ''))}
+                />
+                <span className="shrink-0 text-slate-600">원</span>
+              </div>
+            </Field>
+          )}
           <Field label="참여자">
             <div className="flex flex-wrap gap-2">
               {trip.members.map((m) => (

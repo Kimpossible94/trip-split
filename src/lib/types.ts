@@ -8,9 +8,8 @@ export interface Member {
 export interface Trip {
   id: string
   name: string
+  /** 초대 순서. 나머지 배분 순서이기도 하다 */
   members: Member[]
-  /** 1엔 = ?원, 10^4 배 정수 (9.1234원 → 91234) */
-  krwPerJpyE4: number
 }
 
 export interface ExpenseItem {
@@ -35,8 +34,13 @@ export interface Expense {
   /** 정수 엔 또는 정수 원 */
   amount: number
   currency: Currency
+  /** 이 지출의 환율: 1엔 = ?원의 10^4 배 정수 (9.1234원 → 91234). 엔화 지출에는 필수 */
+  krwPerJpyE4?: number
   participantIds: string[]
   split: SplitMode
+  /** receipts 버킷 안의 경로 (<tripId>/<uuid>.jpg) */
+  receiptPath?: string
+  /** 응답에만 들어가는 짧은 서명 URL. 저장하지 않는다 */
   receiptUrl?: string
   createdAt: string
 }

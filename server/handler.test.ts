@@ -1,0 +1,382 @@
+import { beforeEach, describe, expect, it } from 'vitest'
+import type { Expense, Trip } from '../src/lib/types'
+import { LOCK_MS } from './auth'
+import { handle } from './handler'
+import { TEST_PASSWORD, memoryDeps } from './memory'
+
+let env: ReturnType<typeof memoryDeps>
+
+/** 쿠키를 들고 다니는 브라우저 한 대 */
+function browser() {
+  const jar = new Map<string, string>()
+  async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
+    const h = new Headers(headers)
+    if (jar.size) h.set('cookie', [...jar].map(([k, v]) => `${k}=${v}`).join('; '))
+    let payload: BodyInit | undefined
+    if (body instanceof Uint8Array) payload = body as BodyInit
+    else if (body !== undefined) {
+      payload = JSON.stringify(body)
+      h.set('content-type', 'application/json')
+    }
+    const res = await handle(new Request(`https://app.test${path}`, { method, headers: h, body: payload }), env.deps)
+    for (const c of res.headers.getSetCookie()) {
+      const [pair, ...attrs] = c.split('; ')
+      const [k, v] = pair.split('=')
+      if (attrs.includes('Max-Age=0')) jar.delete(k)
+      else jar.set(k, v)
+    }
+    const text = await res.text()
+    return { status: res.status, body: text ? JSON.parse(text) : null, setCookie: res.headers.getSetCookie() }
+  }
+  return { call, jar }
+}
+type Browser = ReturnType<typeof browser>
+
+async function loginAdmin() {
+  const b = browser()
+  expect((await b.call('POST', '/api/admin/login', { password: TEST_PASSWORD })).status).toBe(200)
+  return b
+}
+async function makeTrip(admin: Browser, name = '도쿄', names = ['가', '나', '다', '라']) {
+  const trip = (await admin.call('POST', '/api/trips', { name })).body as Trip
+  const tokens: string[] = []
+  for (const n of names) tokens.push((await admin.call('POST', `/api/trips/${trip.id}/members`, { name: n })).body.token)
+  const full = (await admin.call('GET', `/api/trips/${trip.id}`)).body as Trip
+  return { trip: full, tokens }
+}
+async function join(token: string, b = browser()) {
+  const r = await b.call('POST', '/api/invites/redeem', { token })
+  return { b, r }
+}
+const expense = (trip: Trip, p: Partial<Expense> = {}): Expense => ({
+  id: crypto.randomUUID(),
+  payerId: trip.members[0].id,
+  store: '라멘',
+  date: '2026-12-18',
+  amount: 3000,
+  currency: 'JPY',
+  participantIds: trip.members.map((m) => m.id),
+  split: { kind: 'equal' },
+  createdAt: '',
+  ...p,
+})
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+const jpegHeaders = { 'content-type': 'image/jpeg' }
+
+beforeEach(() => {
+  env = memoryDeps()
+})
+
+describe('세션 없이는 아무것도 못 본다', () => {
+  it('모든 데이터 API가 401', async () => {
+    const admin = await loginAdmin()
+    const { trip } = await makeTrip(admin)
+    const anon = browser()
+    for (const [m, p] of [
+      ['GET', '/api/trips'],
+      ['POST', '/api/trips'],
+      ['GET', `/api/trips/${trip.id}`],
+      ['GET', `/api/trips/${trip.id}/expenses`],
+      ['GET', `/api/trips/${trip.id}/rate`],
+      ['POST', `/api/trips/${trip.id}/receipts`],
+      ['GET', `/api/trips/${trip.id}/members`],
+    ]) {
+      expect((await anon.call(m, p)).status, `${m} ${p}`).toBe(401)
+    }
+    expect((await anon.call('GET', '/api/session')).body).toEqual({ admin: false, member: null })
+  })
+  it('서명이 틀린 쿠키는 무시', async () => {
+    const admin = await loginAdmin()
+    const forged = browser()
+    const [id] = admin.jar.get('ts_admin')!.split('.')
+    forged.jar.set('ts_admin', `${id}.AAAA`)
+    expect((await forged.call('GET', '/api/trips')).status).toBe(401)
+  })
+})
+
+describe('관리자 로그인', () => {
+  it('쿠키는 HttpOnly·Secure·SameSite=Lax', async () => {
+    const r = await browser().call('POST', '/api/admin/login', { password: TEST_PASSWORD })
+    expect(r.setCookie[0]).toMatch(/^ts_admin=.+; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=\d+$/)
+  })
+  it('틀리면 401, 5번 연속 틀리면 맞는 비밀번호도 15분 잠금', async () => {
+    const b = browser()
+    for (let i = 0; i < 5; i++) expect((await b.call('POST', '/api/admin/login', { password: 'nope' })).status).toBe(401)
+    const locked = await b.call('POST', '/api/admin/login', { password: TEST_PASSWORD })
+    expect(locked.status).toBe(429)
+    expect(locked.body.retryAfterMinutes).toBe(15)
+    env.advance(LOCK_MS - 1000)
+    expect((await b.call('POST', '/api/admin/login', { password: TEST_PASSWORD })).status).toBe(429)
+    env.advance(2000)
+    expect((await b.call('POST', '/api/admin/login', { password: TEST_PASSWORD })).status).toBe(200)
+  })
+  it('중간에 성공하면 실패 횟수가 이어지지 않는다', async () => {
+    const b = browser()
+    for (let i = 0; i < 4; i++) await b.call('POST', '/api/admin/login', { password: 'nope' })
+    await b.call('POST', '/api/admin/login', { password: TEST_PASSWORD })
+    for (let i = 0; i < 4; i++) await b.call('POST', '/api/admin/login', { password: 'nope' })
+    expect((await b.call('POST', '/api/admin/login', { password: TEST_PASSWORD })).status).toBe(200)
+  })
+  it('로그아웃하면 세션이 끊긴다', async () => {
+    const admin = await loginAdmin()
+    const cookie = admin.jar.get('ts_admin')!
+    await admin.call('POST', '/api/logout')
+    const replay = browser()
+    replay.jar.set('ts_admin', cookie)
+    expect((await replay.call('GET', '/api/trips')).status).toBe(401)
+  })
+})
+
+describe('초대 링크', () => {
+  it('열면 그 이름의 멤버로 세션 발급, 이름 선택 없음', async () => {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b, r } = await join(tokens[1])
+    expect(r.status).toBe(200)
+    expect(r.body).toEqual({ tripId: trip.id, memberId: trip.members[1].id })
+    expect((await b.call('GET', '/api/session')).body).toEqual({
+      admin: false,
+      member: { tripId: trip.id, memberId: trip.members[1].id, name: '나' },
+    })
+    expect((await b.call('GET', `/api/trips/${trip.id}`)).status).toBe(200)
+  })
+  it('1회용: 두 번째는 410', async () => {
+    const admin = await loginAdmin()
+    const { tokens } = await makeTrip(admin)
+    expect((await join(tokens[0])).r.status).toBe(200)
+    expect((await join(tokens[0])).r.status).toBe(410)
+  })
+  it('7일 지나면 만료', async () => {
+    const admin = await loginAdmin()
+    const { tokens } = await makeTrip(admin)
+    env.advance(7 * 24 * 3600_000 + 1)
+    expect((await join(tokens[0])).r.status).toBe(410)
+  })
+  it('형식이 틀린·없는 토큰은 410', async () => {
+    expect((await join('x')).r.status).toBe(410)
+    expect((await join('A'.repeat(43))).r.status).toBe(410)
+  })
+  it('재발급하면 이전 토큰과 기존 세션이 모두 끊긴다', async () => {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b: phone } = await join(tokens[0])
+    expect((await phone.call('GET', `/api/trips/${trip.id}`)).status).toBe(200)
+
+    // 아직 안 쓴 다른 멤버 토큰도 재발급하면 무효
+    const again = await admin.call('POST', `/api/trips/${trip.id}/members/${trip.members[0].id}/invite`)
+    const again2 = await admin.call('POST', `/api/trips/${trip.id}/members/${trip.members[1].id}/invite`)
+    expect(again.status).toBe(201)
+    expect((await phone.call('GET', `/api/trips/${trip.id}`)).status).toBe(401)
+    expect((await join(tokens[1])).r.status).toBe(410)
+    expect((await join(again2.body.token)).r.status).toBe(200)
+    expect((await join(again.body.token, phone)).r.status).toBe(200)
+    expect((await phone.call('GET', `/api/trips/${trip.id}`)).status).toBe(200)
+  })
+  it('멤버 상태: 초대 대기 / 입장함', async () => {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin, '도쿄', ['가', '나'])
+    await join(tokens[0])
+    const st = (await admin.call('GET', `/api/trips/${trip.id}/members`)).body
+    expect(st.map((s: { name: string; activeSessions: number; inviteExpiresAt: string | null }) => [s.name, s.activeSessions, !!s.inviteExpiresAt])).toEqual([
+      ['가', 1, false],
+      ['나', 0, true],
+    ])
+  })
+})
+
+describe('권한', () => {
+  it('멤버는 관리자 기능을 못 쓴다', async () => {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b } = await join(tokens[0])
+    expect((await b.call('GET', '/api/trips')).status).toBe(403)
+    expect((await b.call('POST', '/api/trips', { name: 'x' })).status).toBe(403)
+    expect((await b.call('POST', `/api/trips/${trip.id}/members`, { name: '마' })).status).toBe(403)
+    expect((await b.call('POST', `/api/trips/${trip.id}/members/${trip.members[1].id}/invite`)).status).toBe(403)
+    expect((await b.call('DELETE', `/api/trips/${trip.id}/members/${trip.members[1].id}`)).status).toBe(403)
+  })
+  it('멤버는 다른 여행방을 못 본다 (존재 여부도 404로 숨김)', async () => {
+    const admin = await loginAdmin()
+    const a = await makeTrip(admin, 'A')
+    const other = await makeTrip(admin, 'B')
+    const { b } = await join(a.tokens[0])
+    const e = expense(other.trip)
+    await admin.call('PUT', `/api/trips/${other.trip.id}/expenses/${e.id}`, e)
+    for (const [m, p] of [
+      ['GET', `/api/trips/${other.trip.id}`],
+      ['GET', `/api/trips/${other.trip.id}/expenses`],
+      ['DELETE', `/api/trips/${other.trip.id}/expenses/${e.id}`],
+      ['GET', `/api/trips/${crypto.randomUUID()}`],
+    ]) {
+      expect((await b.call(m, p)).status, `${m} ${p}`).toBe(404)
+    }
+    expect((await b.call('POST', `/api/trips/${other.trip.id}/receipts`, JPEG, jpegHeaders)).status).toBe(404)
+    expect((await admin.call('GET', `/api/trips/${other.trip.id}/expenses`)).body).toHaveLength(1)
+  })
+  it('멤버 이름 중복·인원 제한', async () => {
+    const admin = await loginAdmin()
+    const { trip } = await makeTrip(admin, 'A', ['가'])
+    expect((await admin.call('POST', `/api/trips/${trip.id}/members`, { name: '가' })).status).toBe(409)
+    expect((await admin.call('POST', `/api/trips/${trip.id}/members`, { name: '' })).status).toBe(400)
+  })
+  it('지출에 들어 있는 멤버는 삭제 불가, 아니면 삭제되고 세션도 끊긴다', async () => {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const e = expense(trip, { participantIds: [trip.members[0].id, trip.members[1].id] })
+    await admin.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    expect((await admin.call('DELETE', `/api/trips/${trip.id}/members/${trip.members[1].id}`)).status).toBe(409)
+    const { b } = await join(tokens[3])
+    expect((await admin.call('DELETE', `/api/trips/${trip.id}/members/${trip.members[3].id}`)).status).toBe(204)
+    expect((await b.call('GET', `/api/trips/${trip.id}`)).status).toBe(401)
+    expect((await admin.call('GET', `/api/trips/${trip.id}`)).body.members).toHaveLength(3)
+  })
+})
+
+describe('지출 CRUD (멤버)', () => {
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b } = await join(tokens[0])
+    return { admin, trip, b }
+  }
+  it('만들기·목록·수정·삭제', async () => {
+    const { trip, b } = await setup()
+    const e = expense(trip)
+    const put = await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    expect(put.status).toBe(200)
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, { ...e, amount: 4000 })
+    const list = (await b.call('GET', `/api/trips/${trip.id}/expenses`)).body as Expense[]
+    expect(list).toHaveLength(1)
+    expect(list[0].amount).toBe(4000)
+    expect((await b.call('DELETE', `/api/trips/${trip.id}/expenses/${e.id}`)).status).toBe(204)
+    expect((await b.call('GET', `/api/trips/${trip.id}/expenses`)).body).toEqual([])
+  })
+  it('잘못된 입력은 400', async () => {
+    const { admin, trip, b } = await setup()
+    const other = (await makeTrip(admin, 'B')).trip
+    const bad = [
+      expense(trip, { payerId: other.members[0].id }),
+      expense(trip, { participantIds: [] }),
+      expense(trip, { participantIds: [trip.members[0].id, trip.members[0].id] }),
+      expense(trip, { amount: 10.5 }),
+      expense(trip, { amount: -1 }),
+      expense(trip, { krwPerJpyE4: 0 }),
+      expense(trip, { krwPerJpyE4: 9.12 }),
+      expense(trip, { split: { kind: 'items', items: [{ id: 'i', name: 'x', quantity: 1, amount: 1, memberIds: [] }] } }),
+      expense(trip, {
+        split: { kind: 'items', items: [{ id: 'i', name: 'x', quantity: 1, amount: 1, memberIds: [other.members[0].id] }] },
+      }),
+    ]
+    for (const e of bad) expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).status).toBe(400)
+    const e = expense(trip)
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${crypto.randomUUID()}`, e)).status).toBe(400)
+  })
+  it('같은 지출 ID로 다른 방 지출을 덮어쓸 수 없다', async () => {
+    const admin = await loginAdmin()
+    const a = await makeTrip(admin, 'A')
+    const bTrip = await makeTrip(admin, 'B')
+    const e = expense(a.trip)
+    await admin.call('PUT', `/api/trips/${a.trip.id}/expenses/${e.id}`, e)
+    const { b } = await join(bTrip.tokens[0])
+    const hijack = { ...e, payerId: bTrip.trip.members[0].id, participantIds: bTrip.trip.members.map((m) => m.id) }
+    expect((await b.call('PUT', `/api/trips/${bTrip.trip.id}/expenses/${e.id}`, hijack)).status).toBe(404)
+    expect((await b.call('DELETE', `/api/trips/${bTrip.trip.id}/expenses/${e.id}`)).status).toBe(404)
+    const stillA = (await admin.call('GET', `/api/trips/${a.trip.id}/expenses`)).body as Expense[]
+    expect(stillA[0].payerId).toBe(a.trip.members[0].id)
+  })
+})
+
+describe('지출별 환율', () => {
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b } = await join(tokens[0])
+    return { trip, b }
+  }
+  it('보낸 환율이 없으면 환율 API 값을 기록', async () => {
+    const { trip, b } = await setup()
+    const e = expense(trip)
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).body.krwPerJpyE4).toBe(82016)
+  })
+  it('화면에서 고친 환율은 그대로 기록', async () => {
+    const { trip, b } = await setup()
+    const e = expense(trip, { krwPerJpyE4: 91234 })
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).body.krwPerJpyE4).toBe(91234)
+  })
+  it('환율 API 실패 → 이 방의 마지막 환율 → 없으면 직접 입력 요구', async () => {
+    const { trip, b } = await setup()
+    env.state.rate = null
+    expect((await b.call('GET', `/api/trips/${trip.id}/rate`)).body).toEqual({ krwPerJpyE4: null, source: null, date: null })
+    const first = expense(trip)
+    const r = await b.call('PUT', `/api/trips/${trip.id}/expenses/${first.id}`, first)
+    expect(r.status).toBe(400)
+    expect(r.body.needRate).toBe(true)
+
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${first.id}`, { ...first, krwPerJpyE4: 90000 })
+    expect((await b.call('GET', `/api/trips/${trip.id}/rate`)).body).toEqual({ krwPerJpyE4: 90000, source: 'last', date: null })
+    const second = expense(trip)
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${second.id}`, second)).body.krwPerJpyE4).toBe(90000)
+  })
+  it('GET rate: 환율 API 값', async () => {
+    const { trip, b } = await setup()
+    expect((await b.call('GET', `/api/trips/${trip.id}/rate`)).body).toEqual({
+      krwPerJpyE4: 82016,
+      source: 'api',
+      date: '2026-12-09',
+    })
+  })
+  it('원화 지출에는 환율을 저장하지 않는다', async () => {
+    const { trip, b } = await setup()
+    const e = expense(trip, { currency: 'KRW', krwPerJpyE4: 91234 })
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).body.krwPerJpyE4).toBeUndefined()
+  })
+})
+
+describe('영수증 사진', () => {
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b } = await join(tokens[0])
+    return { admin, trip, b }
+  }
+  it('업로드 → 지출에 첨부 → 목록에서 서명 URL', async () => {
+    const { trip, b } = await setup()
+    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
+    expect(up.status).toBe(201)
+    expect(up.body.path.startsWith(`${trip.id}/`)).toBe(true)
+    const e = expense(trip, { receiptPath: up.body.path, receiptUrl: 'https://evil.test/x' })
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    const [got] = (await b.call('GET', `/api/trips/${trip.id}/expenses`)).body as Expense[]
+    expect(got.receiptUrl).toBe(`https://signed.test/${up.body.path}?token=x`)
+  })
+  it('다른 방의 사진 경로는 붙일 수 없다', async () => {
+    const { admin, trip, b } = await setup()
+    const other = (await makeTrip(admin, 'B')).trip
+    const up = await admin.call('POST', `/api/trips/${other.id}/receipts`, JPEG, jpegHeaders)
+    for (const receiptPath of [up.body.path, `${trip.id}/../${up.body.path}`, `${trip.id}/x.jpg`]) {
+      const e = expense(trip, { receiptPath })
+      expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).status).toBe(400)
+    }
+  })
+  it('JPEG가 아니면 거부', async () => {
+    const { trip, b } = await setup()
+    expect((await b.call('POST', `/api/trips/${trip.id}/receipts`, new Uint8Array([1, 2, 3]), jpegHeaders)).status).toBe(415)
+    expect((await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, { 'content-type': 'image/png' })).status).toBe(415)
+  })
+  it('지출을 지우면 사진도 지운다', async () => {
+    const { trip, b } = await setup()
+    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
+    const e = expense(trip, { receiptPath: up.body.path })
+    await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    await b.call('DELETE', `/api/trips/${trip.id}/expenses/${e.id}`)
+    expect(env.files.has(up.body.path)).toBe(false)
+  })
+})
+
+describe('라우팅', () => {
+  it('vercel rewrite 형식(?__path=)도 같은 라우팅', async () => {
+    const admin = await loginAdmin()
+    const { trip } = await makeTrip(admin)
+    expect((await admin.call('GET', `/api?__path=trips/${trip.id}`)).body.id).toBe(trip.id)
+  })
+})

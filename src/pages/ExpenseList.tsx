@@ -3,7 +3,6 @@ import { Card, TopBar } from '../components/ui'
 import { formatMoney } from '../lib/money'
 import { expenseSharesKrw } from '../lib/settle'
 import { expenseShares } from '../lib/split'
-import { shareInvite } from '../share'
 import { useTrip } from './tripCtx'
 
 const DOW = ['일', '월', '화', '수', '목', '금', '토']
@@ -13,7 +12,7 @@ function dateLabel(d: string) {
 }
 
 export default function ExpenseList() {
-  const { trip, expenses, me, setMe } = useTrip()
+  const { trip, expenses, me, session } = useTrip()
   const order = trip.members.map((m) => m.id)
   const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
 
@@ -22,28 +21,31 @@ export default function ExpenseList() {
   for (const e of sorted) byDate.set(e.date, [...(byDate.get(e.date) ?? []), e])
 
   let myTotalKrw = 0
-  for (const e of expenses) myTotalKrw += expenseSharesKrw(e, trip)[me] ?? 0
+  let totalKrw = 0
+  for (const e of expenses) {
+    const s = expenseSharesKrw(e, order)
+    for (const v of Object.values(s)) totalKrw += v
+    if (me) myTotalKrw += s[me] ?? 0
+  }
 
   return (
     <>
       <TopBar
         title={trip.name}
-        left={
-          <button className="text-sm text-slate-500" onClick={() => setMe(null)}>
-            {nameOf(me)} ▾
-          </button>
-        }
+        left={<span className="text-sm text-slate-500">{me ? nameOf(me) : '관리자'}</span>}
         right={
-          <button className="text-sm font-semibold text-teal-700" onClick={() => shareInvite(trip.id, trip.name)}>
-            초대
-          </button>
+          session.admin ? (
+            <Link to={`/admin/t/${trip.id}`} className="text-sm font-semibold text-teal-700">
+              관리
+            </Link>
+          ) : undefined
         }
       />
       <main className="space-y-4 p-4">
         <Card className="flex items-center justify-between">
           <div>
-            <p className="text-xs text-slate-500">내가 쓴 돈 (원화 환산)</p>
-            <p className="text-xl font-bold">{formatMoney(myTotalKrw, 'KRW')}</p>
+            <p className="text-xs text-slate-500">{me ? '내가 쓴 돈' : '전체 지출'} (원화 환산)</p>
+            <p className="text-xl font-bold">{formatMoney(me ? myTotalKrw : totalKrw, 'KRW')}</p>
           </div>
           <p className="text-xs text-slate-500">지출 {expenses.length}건</p>
         </Card>
@@ -61,7 +63,7 @@ export default function ExpenseList() {
             <h2 className="mb-2 px-1 text-sm font-semibold text-slate-500">{dateLabel(date)}</h2>
             <ul className="divide-y divide-slate-100 overflow-hidden rounded-2xl bg-white shadow-sm">
               {list.map((e) => {
-                const mine = expenseShares(e, order)[me] ?? 0
+                const mine = me ? (expenseShares(e, order)[me] ?? 0) : null
                 return (
                   <li key={e.id}>
                     <Link to={`e/${e.id}`} className="flex items-center gap-3 px-4 py-3 active:bg-slate-50">
@@ -77,9 +79,11 @@ export default function ExpenseList() {
                       </div>
                       <div className="text-right">
                         <p className="font-semibold">{formatMoney(e.amount, e.currency)}</p>
-                        <p className={`text-xs ${mine ? 'text-teal-700' : 'text-slate-400'}`}>
-                          내 몫 {formatMoney(mine, e.currency)}
-                        </p>
+                        {mine !== null && (
+                          <p className={`text-xs ${mine ? 'text-teal-700' : 'text-slate-400'}`}>
+                            내 몫 {formatMoney(mine, e.currency)}
+                          </p>
+                        )}
                       </div>
                     </Link>
                   </li>

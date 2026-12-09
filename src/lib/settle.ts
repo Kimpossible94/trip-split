@@ -1,6 +1,23 @@
-import { allocate, toKrw } from './money'
-import { expenseShares } from './split'
+import { allocate, toKrw } from './money.js'
+import { expenseShares } from './split.js'
 import type { Expense, Shares, Trip } from './types'
+
+/** 지출 총액의 원화 금액 (지출에 저장된 환율로) */
+export function expenseKrw(e: Expense): number {
+  if (e.currency === 'KRW') return e.amount
+  if (!e.krwPerJpyE4) throw new Error(`expense ${e.id} has no exchange rate`)
+  return toKrw(e.amount, e.currency, e.krwPerJpyE4)
+}
+
+/** 엔화 병기용 기준 환율: 가장 최근(날짜·등록순) 엔화 지출의 환율 */
+export function referenceRate(expenses: Expense[]): number | null {
+  let best: Expense | null = null
+  for (const e of expenses) {
+    if (e.currency !== 'JPY' || !e.krwPerJpyE4) continue
+    if (!best || e.date > best.date || (e.date === best.date && e.createdAt > best.createdAt)) best = e
+  }
+  return best?.krwPerJpyE4 ?? null
+}
 
 export interface Balance {
   memberId: string
@@ -20,18 +37,17 @@ export interface Transfer {
  * 지출 한 건의 원화 몫. 총액을 먼저 원화로 바꾸고(반올림 1회),
  * 그 원화 총액을 원래 통화 몫의 비율로 다시 나눈다 → 합 = 원화 총액
  */
-export function expenseSharesKrw(expense: Expense, trip: Trip): Shares {
-  const order = trip.members.map((m) => m.id)
-  const shares = expenseShares(expense, order)
+export function expenseSharesKrw(expense: Expense, memberOrder: string[]): Shares {
+  const shares = expenseShares(expense, memberOrder)
   if (expense.currency === 'KRW') return shares
-  const totalKrw = toKrw(expense.amount, expense.currency, trip.krwPerJpyE4)
+  const totalKrw = expenseKrw(expense)
   const ids = Object.keys(shares)
   if (ids.length === 0) return {}
   const weights = ids.map((id) => shares[id])
   if (weights.some((w) => w < 0) || weights.every((w) => w === 0)) {
     // 음수 몫이 생기는 특수한 경우: 사람별로 따로 환산하고 차이는 첫 사람에게
     const out: Shares = {}
-    ids.forEach((id) => (out[id] = toKrw(shares[id], expense.currency, trip.krwPerJpyE4)))
+    ids.forEach((id) => (out[id] = toKrw(shares[id], expense.currency, expense.krwPerJpyE4!)))
     const gap = totalKrw - Object.values(out).reduce((a, b) => a + b, 0)
     out[ids[0]] += gap
     return out
@@ -40,7 +56,8 @@ export function expenseSharesKrw(expense: Expense, trip: Trip): Shares {
   return Object.fromEntries(ids.map((id, i) => [id, parts[i]]))
 }
 
-export function computeBalances(trip: Trip, expenses: Expense[]): Balance[] {
+export function computeBalances(trip: Pick<Trip, 'members'>, expenses: Expense[]): Balance[] {
+  const order = trip.members.map((m) => m.id)
   const paid: Shares = {}
   const owed: Shares = {}
   for (const m of trip.members) {
@@ -49,8 +66,8 @@ export function computeBalances(trip: Trip, expenses: Expense[]): Balance[] {
   }
   for (const e of expenses) {
     if (!(e.payerId in paid)) throw new Error(`unknown payer: ${e.payerId}`)
-    paid[e.payerId] += toKrw(e.amount, e.currency, trip.krwPerJpyE4)
-    for (const [id, v] of Object.entries(expenseSharesKrw(e, trip))) owed[id] += v
+    paid[e.payerId] += expenseKrw(e)
+    for (const [id, v] of Object.entries(expenseSharesKrw(e, order))) owed[id] += v
   }
   return trip.members.map((m) => ({
     memberId: m.id,

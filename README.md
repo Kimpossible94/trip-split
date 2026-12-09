@@ -2,20 +2,38 @@
 
 친구 4명 일본 여행 정산 PWA. 규칙과 범위는 [CLAUDE.md](CLAUDE.md).
 
+## 구조
+
+- `src/` 화면 (Vite + React). `src/lib/`은 정산 순수 함수 (분배, 환산, 최소 송금)
+- `api/index.ts` Vercel 함수 하나가 `/api/*`를 모두 받는다 (`vercel.json` rewrite)
+- `server/` API 로직. `handler.ts`(라우팅·권한) / `supabase.ts`(DB·Storage) / `auth.ts`(세션·초대 토큰) / `rate.ts`(환율 API)
+- `supabase/schema.sql` DB·Storage 스키마 (Supabase SQL Editor에서 실행)
+
+## 접근 방식
+
+- 관리자: 첫 화면에서 `ADMIN_PASSWORD`로 로그인 → 여행방 만들기 → 친구 이름 입력 → 1회용 초대 링크(7일) 공유
+- 친구: 초대 링크를 열면 그 이름으로 바로 입장 (httpOnly 쿠키 세션)
+- iPhone: 링크를 **Safari에서 연 다음** 홈 화면에 추가해야 앱에서도 로그인이 유지된다 (iOS 17.2+는 추가하는 순간 Safari 쿠키가 앱으로 복사됨). 앱이 로그인 화면으로 열리면 관리자가 재발급한 링크를 앱의 "초대 링크 붙여넣기"에 넣는다
+- 관리자도 정산에 참여하려면 자기 이름으로 초대해서 그 링크로 들어간다
+
 ## 실행
 
 ```bash
 npm install
-npm run dev          # http://localhost:5173
-npm run dev -- --host  # 같은 와이파이의 폰에서 확인
-npm run test         # 정산 로직 단위 테스트
+npm run test    # 정산·API 단위 테스트
 npm run lint
 npm run build
+npx vercel dev  # 화면 + /api (Vercel 로그인·link, 환경변수 필요)
 ```
 
-지금은 데이터가 목(브라우저 localStorage)이다. `/t/demo`에 데모 여행방이 있다.
-영수증 인식도 목이라 항상 같은 편의점 영수증 결과를 돌려주고, 파일 이름에 `fail`이 들어 있으면 한도 초과 흐름을 보여준다.
+`npm run dev`(vite만)에는 `/api`가 없어서 화면이 동작하지 않는다.
+
+환경변수 이름은 `env.example` 참고. `SESSION_SECRET`은 32자 이상 랜덤 값:
+`node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`
+
+영수증 인식은 아직 목이라 항상 같은 편의점 영수증 결과를 돌려주고, 파일 이름에 `fail`이 들어 있으면 한도 초과 흐름을 보여준다.
 
 ## 나중에
 
-- (1차 범위 밖 아이디어는 여기에 적는다)
+- 영수증을 올렸지만 지출을 저장하지 않은 사진 정리 (지금은 Storage에 남는다)
+- 지출 목록 자동 새로고침 (지금은 화면을 다시 열 때 불러온다)

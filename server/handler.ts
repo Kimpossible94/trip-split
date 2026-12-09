@@ -1,0 +1,345 @@
+import { expenseShares } from '../src/lib/split.js'
+import type { Expense, Trip } from '../src/lib/types.js'
+import {
+  ADMIN_COOKIE,
+  ADMIN_SESSION_MS,
+  INVITE_MS,
+  MAX_FAILS,
+  MEMBER_COOKIE,
+  MEMBER_SESSION_MS,
+  lockState,
+  parseCookies,
+  passwordMatches,
+  setCookie,
+  sha256hex,
+  signSession,
+  verifySession,
+  type SessionKind,
+} from './auth.js'
+import type { Deps, SessionRecord, StoredExpense } from './ports.js'
+import {
+  UUID_RE,
+  checkAgainstTrip,
+  expenseSchema,
+  loginSchema,
+  memberNameSchema,
+  newTripSchema,
+  redeemSchema,
+} from './validate.js'
+
+export const SIGNED_URL_TTL_SEC = 60 * 60
+export const MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+export const MAX_MEMBERS = 10
+
+class Res {
+  readonly cookies: string[] = []
+  json(body: unknown, status = 200): Response {
+    const h = new Headers({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    for (const c of this.cookies) h.append('set-cookie', c)
+    return new Response(status === 204 ? null : JSON.stringify(body), { status, headers: h })
+  }
+  fail(status: number, message: string, extra: Record<string, unknown> = {}) {
+    return this.json({ error: message, ...extra }, status)
+  }
+}
+
+const NOT_FOUND = '찾을 수 없어요'
+
+async function readJson(req: Request): Promise<unknown> {
+  if (!(req.headers.get('content-type') ?? '').startsWith('application/json')) return undefined
+  try {
+    return await req.json()
+  } catch {
+    return undefined
+  }
+}
+
+/** /api/... 경로를 세그먼트로. vercel.json rewrite가 붙이는 ?__path= 도 받는다 */
+export function routeOf(req: Request): string[] {
+  const url = new URL(req.url)
+  let path = url.pathname
+  if (!path.startsWith('/api/') && url.searchParams.has('__path')) path = `/api/${url.searchParams.get('__path')}`
+  return path.replace(/^\/api\/?/, '').split('/').filter(Boolean)
+}
+
+interface Auth {
+  admin: SessionRecord | null
+  member: SessionRecord | null
+}
+
+async function authenticate(req: Request, deps: Deps): Promise<Auth> {
+  const cookies = parseCookies(req.headers.get('cookie'))
+  const now = deps.now()
+  const load = async (kind: SessionKind, name: string) => {
+    const id = verifySession(deps.config.sessionSecret, kind, cookies[name])
+    if (!id || !UUID_RE.test(id)) return null
+    const s = await deps.repo.getSession(id)
+    if (!s || s.kind !== kind || s.revokedAt || s.expiresAt <= now) return null
+    return s
+  }
+  const [admin, member] = await Promise.all([load('admin', ADMIN_COOKIE), load('member', MEMBER_COOKIE)])
+  return { admin, member }
+}
+
+export async function handle(req: Request, deps: Deps): Promise<Response> {
+  try {
+    return await route(req, deps, new Res())
+  } catch (e) {
+    console.error(e)
+    return new Res().fail(500, '서버 오류가 났어요. 잠시 후 다시 시도해 주세요')
+  }
+}
+
+async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
+  const seg = routeOf(req)
+  const m = req.method
+  const path = seg.join('/')
+
+  // ---- 세션 없이 부를 수 있는 것: 로그인, 초대 사용, 세션 확인
+  if (path === 'admin/login' && m === 'POST') return adminLogin(req, deps, res)
+  if (path === 'invites/redeem' && m === 'POST') return redeemInvite(req, deps, res)
+
+  const auth = await authenticate(req, deps)
+
+  if (path === 'session' && m === 'GET') {
+    return res.json({
+      admin: !!auth.admin,
+      member: auth.member
+        ? { tripId: auth.member.tripId, memberId: auth.member.memberId, name: auth.member.memberName }
+        : null,
+    })
+  }
+  if (path === 'logout' && m === 'POST') {
+    const now = deps.now()
+    for (const s of [auth.admin, auth.member]) if (s) await deps.repo.revokeSession(s.id, now)
+    res.cookies.push(setCookie(ADMIN_COOKIE, '', 0), setCookie(MEMBER_COOKIE, '', 0))
+    return res.json(null, 204)
+  }
+
+  if (!auth.admin && !auth.member) return res.fail(401, '로그인이 필요해요')
+
+  if (seg[0] !== 'trips') return res.fail(404, NOT_FOUND)
+
+  // ---- /api/trips (관리자)
+  if (seg.length === 1) {
+    if (!auth.admin) return res.fail(403, '관리자만 할 수 있어요')
+    if (m === 'GET') return res.json(await deps.repo.listTrips())
+    if (m === 'POST') {
+      const p = newTripSchema.safeParse(await readJson(req))
+      if (!p.success) return res.fail(400, '여행 이름을 확인해 주세요')
+      const trip = { id: deps.newId(), name: p.data.name }
+      await deps.repo.insertTrip(trip)
+      return res.json({ ...trip, members: [] }, 201)
+    }
+    return res.fail(405, 'method not allowed')
+  }
+
+  // ---- /api/trips/:tripId/... : 관리자이거나 이 방의 멤버여야 한다
+  const tripId = seg[1].toLowerCase()
+  if (!UUID_RE.test(tripId)) return res.fail(404, NOT_FOUND)
+  const isMember = auth.member?.tripId === tripId
+  if (!auth.admin && !isMember) return res.fail(404, NOT_FOUND) // 다른 방은 존재 여부도 알려주지 않는다
+  const trip = await deps.repo.getTrip(tripId)
+  if (!trip) return res.fail(404, NOT_FOUND)
+  const adminOnly = () => (auth.admin ? null : res.fail(403, '관리자만 할 수 있어요'))
+
+  if (seg.length === 2) {
+    if (m === 'GET') return res.json(trip)
+    return res.fail(405, 'method not allowed')
+  }
+
+  // ---- GET /api/trips/:tripId/rate : 등록 화면에 미리 채울 환율 (환율 API → 마지막 환율 → null)
+  if (seg[2] === 'rate' && seg.length === 3) {
+    if (m !== 'GET') return res.fail(405, 'method not allowed')
+    return res.json(await currentRate(deps, tripId))
+  }
+
+  // ---- 멤버·초대 (관리자)
+  if (seg[2] === 'members') {
+    const deny = adminOnly()
+    if (deny) return deny
+    if (seg.length === 3) {
+      if (m === 'GET') return res.json(await deps.repo.memberStatuses(tripId, deps.now()))
+      if (m === 'POST') {
+        const p = memberNameSchema.safeParse(await readJson(req))
+        if (!p.success) return res.fail(400, '이름은 1~20자로 입력해 주세요')
+        if (trip.members.length >= MAX_MEMBERS) return res.fail(400, `멤버는 ${MAX_MEMBERS}명까지예요`)
+        const member = await deps.repo.insertMember(tripId, { id: deps.newId(), name: p.data.name })
+        if (member === 'duplicate') return res.fail(409, '같은 이름의 멤버가 있어요')
+        return res.json({ member, ...(await issueInvite(deps, member.id)) }, 201)
+      }
+      return res.fail(405, 'method not allowed')
+    }
+    const memberId = seg[3].toLowerCase()
+    if (!trip.members.some((x) => x.id === memberId)) return res.fail(404, NOT_FOUND)
+    if (seg.length === 5 && seg[4] === 'invite' && m === 'POST') {
+      // 재발급: 이전 초대와 기존 세션을 모두 끊는다
+      await deps.repo.revokeMemberSessions(memberId, deps.now())
+      return res.json(await issueInvite(deps, memberId), 201)
+    }
+    if (seg.length === 4 && m === 'DELETE') {
+      const used = (await deps.repo.listExpenses(tripId)).some((e) => expenseMentions(e, memberId))
+      if (used) return res.fail(409, '지출에 들어 있는 멤버는 삭제할 수 없어요')
+      await deps.repo.revokeMemberSessions(memberId, deps.now())
+      await deps.repo.deleteMember(tripId, memberId)
+      return res.json(null, 204)
+    }
+    return res.fail(405, 'method not allowed')
+  }
+
+  // ---- 지출 (관리자 또는 이 방 멤버)
+  if (seg[2] === 'expenses' && seg.length === 3) {
+    if (m !== 'GET') return res.fail(405, 'method not allowed')
+    return res.json(await withSignedUrls(deps, tripId, await deps.repo.listExpenses(tripId)))
+  }
+
+  if (seg[2] === 'expenses' && seg.length === 4) {
+    const expenseId = seg[3].toLowerCase()
+    if (!UUID_RE.test(expenseId)) return res.fail(404, NOT_FOUND)
+    if (m === 'PUT') return putExpense(req, deps, res, trip, expenseId)
+    if (m === 'DELETE') {
+      const gone = await deps.repo.deleteExpense(tripId, expenseId)
+      if (!gone) return res.fail(404, NOT_FOUND)
+      if (gone.receiptPath) await deps.receipts.remove([gone.receiptPath]).catch((e) => console.error(e))
+      return res.json(null, 204)
+    }
+    return res.fail(405, 'method not allowed')
+  }
+
+  // ---- POST /api/trips/:tripId/receipts (본문: JPEG 바이트)
+  if (seg[2] === 'receipts' && seg.length === 3) {
+    if (m !== 'POST') return res.fail(405, 'method not allowed')
+    if (!(req.headers.get('content-type') ?? '').startsWith('image/jpeg')) return res.fail(415, 'JPEG만 올릴 수 있어요')
+    const bytes = new Uint8Array(await req.arrayBuffer())
+    if (bytes.length === 0 || bytes.length > MAX_RECEIPT_BYTES) return res.fail(413, '사진이 너무 커요')
+    if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return res.fail(415, 'JPEG 파일이 아니에요')
+    const path = `${tripId}/${deps.newId()}.jpg`
+    await deps.receipts.upload(path, bytes)
+    const urls = await deps.receipts.signedUrls([path], SIGNED_URL_TTL_SEC)
+    return res.json({ path, url: urls[path] }, 201)
+  }
+
+  return res.fail(404, NOT_FOUND)
+}
+
+async function adminLogin(req: Request, deps: Deps, res: Res): Promise<Response> {
+  const now = deps.now()
+  const lock = lockState(await deps.repo.recentLoginAttempts(MAX_FAILS), now)
+  if (lock.locked) {
+    const minutes = Math.ceil((lock.until.getTime() - now.getTime()) / 60_000)
+    return res.fail(429, `로그인을 너무 많이 틀렸어요. ${minutes}분 뒤에 다시 시도해 주세요`, { retryAfterMinutes: minutes })
+  }
+  const p = loginSchema.safeParse(await readJson(req))
+  const ok = p.success && passwordMatches(p.data.password, deps.config.adminPassword)
+  await deps.repo.recordLoginAttempt(ok, now)
+  if (!ok) return res.fail(401, '비밀번호가 맞지 않아요')
+  const id = deps.newId()
+  await deps.repo.insertSession({ id, kind: 'admin', memberId: null, expiresAt: new Date(now.getTime() + ADMIN_SESSION_MS) })
+  res.cookies.push(setCookie(ADMIN_COOKIE, signSession(deps.config.sessionSecret, 'admin', id), ADMIN_SESSION_MS))
+  return res.json({ admin: true })
+}
+
+async function redeemInvite(req: Request, deps: Deps, res: Res): Promise<Response> {
+  const p = redeemSchema.safeParse(await readJson(req))
+  const bad = () => res.fail(410, '이미 사용했거나 만료된 초대 링크예요. 관리자에게 새 링크를 받아 주세요')
+  if (!p.success) return bad()
+  const now = deps.now()
+  const used = await deps.repo.consumeInvite(sha256hex(p.data.token), now)
+  if (!used) return bad()
+
+  // 이 브라우저의 이전 멤버 세션은 끊는다
+  const prev = verifySession(deps.config.sessionSecret, 'member', parseCookies(req.headers.get('cookie'))[MEMBER_COOKIE])
+  if (prev && UUID_RE.test(prev)) await deps.repo.revokeSession(prev, now)
+
+  const id = deps.newId()
+  await deps.repo.insertSession({
+    id,
+    kind: 'member',
+    memberId: used.memberId,
+    expiresAt: new Date(now.getTime() + MEMBER_SESSION_MS),
+  })
+  res.cookies.push(setCookie(MEMBER_COOKIE, signSession(deps.config.sessionSecret, 'member', id), MEMBER_SESSION_MS))
+  return res.json({ tripId: used.tripId, memberId: used.memberId })
+}
+
+async function issueInvite(deps: Deps, memberId: string) {
+  const token = deps.newToken()
+  const expiresAt = new Date(deps.now().getTime() + INVITE_MS)
+  await deps.repo.replaceInvite(memberId, sha256hex(token), expiresAt)
+  // 링크는 클라이언트가 /join#<token> 으로 만든다 (fragment라 서버 로그·Referer에 남지 않는다)
+  return { token, expiresAt: expiresAt.toISOString() }
+}
+
+async function currentRate(
+  deps: Deps,
+  tripId: string,
+): Promise<{ krwPerJpyE4: number | null; source: 'api' | 'last' | null; date: string | null }> {
+  const fetched = await deps.fetchRate()
+  if (fetched) return { krwPerJpyE4: fetched.krwPerJpyE4, source: 'api', date: fetched.date }
+  const last = await deps.repo.lastRate(tripId)
+  return last ? { krwPerJpyE4: last, source: 'last', date: null } : { krwPerJpyE4: null, source: null, date: null }
+}
+
+function expenseMentions(e: StoredExpense, memberId: string): boolean {
+  if (e.payerId === memberId || e.participantIds.includes(memberId)) return true
+  return e.split.kind === 'items' && e.split.items.some((it) => it.memberIds.includes(memberId))
+}
+
+async function putExpense(req: Request, deps: Deps, res: Res, trip: Trip, expenseId: string): Promise<Response> {
+  const p = expenseSchema.safeParse(await readJson(req))
+  if (!p.success) {
+    const i = p.error.issues[0]
+    return res.fail(400, `입력이 올바르지 않아요${i ? ` (${i.path.join('.')})` : ''}`)
+  }
+  const input = p.data
+  if (input.id.toLowerCase() !== expenseId) return res.fail(400, '지출 ID가 맞지 않아요')
+  const bad = checkAgainstTrip(trip, input)
+  if (bad) return res.fail(400, bad)
+
+  // 엔화 지출의 환율: 화면에서 보낸 값(수정했을 수 있음) → 환율 API → 이 방의 마지막 환율 → 직접 입력 요구
+  let krwPerJpyE4: number | undefined
+  if (input.currency === 'JPY') {
+    krwPerJpyE4 = input.krwPerJpyE4 ?? (await currentRate(deps, trip.id)).krwPerJpyE4 ?? undefined
+    if (!krwPerJpyE4) return res.fail(400, '환율을 가져오지 못했어요. 환율을 직접 입력해 주세요', { needRate: true })
+  }
+
+  const e: StoredExpense = {
+    id: expenseId,
+    payerId: input.payerId,
+    store: input.store,
+    date: input.date,
+    amount: input.amount,
+    currency: input.currency,
+    krwPerJpyE4,
+    participantIds: input.participantIds,
+    split: input.split,
+    receiptPath: input.receiptPath,
+    createdAt: deps.now().toISOString(),
+  }
+  try {
+    expenseShares(e, trip.members.map((x) => x.id))
+  } catch {
+    return res.fail(400, '나누는 방식이 올바르지 않아요')
+  }
+
+  const before = await deps.repo.getExpense(trip.id, expenseId)
+  let saved = await deps.repo.updateExpense(trip.id, e)
+  if (!saved) {
+    const r = await deps.repo.insertExpense(trip.id, e)
+    // 다른 방의 지출 ID를 쓰려는 경우: 존재 여부를 드러내지 않고 404
+    if (r === 'conflict') return res.fail(404, NOT_FOUND)
+    saved = r
+  }
+  if (before?.receiptPath && before.receiptPath !== saved.receiptPath) {
+    await deps.receipts.remove([before.receiptPath]).catch((err) => console.error(err))
+  }
+  const [out] = await withSignedUrls(deps, trip.id, [saved])
+  return res.json(out)
+}
+
+async function withSignedUrls(deps: Deps, tripId: string, list: StoredExpense[]): Promise<Expense[]> {
+  // 방어적으로: 이 방 폴더의 사진만 서명한다
+  const paths = list.map((e) => e.receiptPath).filter((p): p is string => !!p && p.startsWith(`${tripId}/`))
+  const urls = paths.length ? await deps.receipts.signedUrls(paths, SIGNED_URL_TTL_SEC) : {}
+  return list.map((e) => (e.receiptPath && urls[e.receiptPath] ? { ...e, receiptUrl: urls[e.receiptPath] } : { ...e }))
+}

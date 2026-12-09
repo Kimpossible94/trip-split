@@ -1,4 +1,4 @@
-import { allocate, assertInt, splitEvenly } from './money'
+import { allocate, assertInt, splitEvenly } from './money.js'
 import type { Expense, ExpenseItem, Shares } from './types'
 
 /** ids를 멤버 순서대로 정렬 (나머지 배분을 결정적으로 만들기 위해) */
