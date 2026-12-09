@@ -33,17 +33,18 @@
 - 모든 `/api` 요청은 여행방 ID를 확인하고, 다른 방의 데이터·사진에 접근할 수 없어야 한다
 - 이 앱 범위에서는 이 정도로 충분하다. 계정 시스템은 만들지 않는다
 
-## 영수증 인식 (Claude API)
-- `/api` 서버 함수에서만 호출한다. API 키는 Vercel 환경변수 `ANTHROPIC_API_KEY`에만 둔다. 브라우저 코드·커밋에 키를 넣지 않는다
-- 구현 전에 `claude-api` 스킬을 읽고 그대로 따른다 (TypeScript SDK `@anthropic-ai/sdk`, 이미지는 base64 image 블록)
-- 모델: `claude-opus-5-5`, `output_config.effort: "low"` (단순 추출이라 낮은 effort로 충분)
-- 결과는 structured outputs(`client.messages.parse` + `zodOutputFormat`)로 받는다. 스키마 예: 가게명, 날짜, 통화, 품목[{이름, 수량, 금액}], 합계, 세금/할인 줄. 일본어 품목명은 원문과 짧은 한국어 번역을 함께 받는다
-- `stop_reason`이 `refusal`이거나 파싱 실패(`parsed_output` 없음)면 에러 대신 "직접 입력" 흐름으로 넘긴다
-- 비용: 영수증 1장에 수십 원 수준. **개발 중 실제 API 호출은 테스트 영수증 몇 장으로 제한**하고, 단위 테스트에서는 클라이언트를 목으로 대체한다
+## 영수증 인식 (Gemini API 무료 티어)
+- 비용 0원으로 쓰기 위해 Google Gemini API 무료 티어를 쓴다. 키는 Google AI Studio에서 발급한다
+- `/api` 서버 함수에서만 호출한다. API 키는 Vercel 환경변수 `GEMINI_API_KEY`에만 둔다. 브라우저 코드·커밋에 키를 넣지 않는다
+- SDK는 Google 공식 `@google/genai`를 쓴다. 모델명·호출 방법은 추측하지 말고 구현 시점의 공식 문서로 확인한다 (이미지 인식이 되는 무료 티어 Flash 계열 모델)
+- 결과는 JSON 스키마를 지정한 구조화 출력(responseSchema)으로 받고, 서버에서 zod로 한 번 더 검증한다. 스키마 예: 가게명, 날짜, 통화, 품목[{이름, 수량, 금액}], 합계, 세금/할인 줄. 일본어 품목명은 원문과 짧은 한국어 번역을 함께 받는다
+- 무료 티어는 분당·일일 요청 한도가 있다. 429(한도 초과)나 인식 실패·검증 실패면 에러 대신 "직접 입력" 흐름으로 넘기고 이유를 짧게 보여준다
+- 무료 티어는 입력이 Google 서비스 개선에 쓰일 수 있다. 앱 첫 화면이나 영수증 촬영 화면에 한 줄로 알린다
+- 개발 중 실제 API 호출은 테스트 영수증 몇 장으로 제한하고, 단위 테스트에서는 클라이언트를 목으로 대체한다
 
 ## 환경변수
-- 필요한 이름만 `env.example`에 적는다 (`ANTHROPIC_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`). `.env`, `.env.*`는 읽지 않는다
-- 사용자가 Supabase·Vercel 계정과 API 키를 준비해야 하는 단계에서는 멈추고, 무엇을 어디에 넣어야 하는지 정확히 안내한다
+- 필요한 이름만 `env.example`에 적는다 (`GEMINI_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`). `.env`, `.env.*`는 읽지 않는다
+- 사용자가 Supabase·Vercel 계정과 Gemini API 키를 준비해야 하는 단계에서는 멈추고, 무엇을 어디에 넣어야 하는지 정확히 안내한다
 
 ## 검증 방법
 - `npm run test` (정산 로직 단위 테스트), `npm run lint`, `npm run build`

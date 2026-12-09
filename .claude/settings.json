@@ -13,7 +13,7 @@
       "Bash(git commit:*)"
     ],
     "ask": [
-      "Bash(*api.anthropic.com*)",
+      "Bash(*generativelanguage.googleapis.com*)",
       "Bash(vercel deploy:*)",
       "Bash(vercel --prod:*)",
       "Bash(npx vercel:*)",
