@@ -4,16 +4,19 @@ import type { ReceiptScan, ScanResult } from '../src/lib/receipt.js'
 
 /**
  * 영수증 인식 (Gemini API 무료 티어). 모델·옵션은 구현 시점 공식 문서와 SDK 타입으로 확인함:
- * - 모델: gemini-3.5-flash-lite (무료 티어, generateContent 지원 — models.get으로 확인). 실측에서 3.8-flash는
- *   20초 넘게 걸리거나 503(혼잡)이 잦아서, 빠른 lite를 기본으로 두고 실패하면 3.8-flash로 한 번 더 시도한다
+ * - 모델: 무료 티어, generateContent 지원 (models.get으로 확인). 기본은 빠른 gemini-3.5-flash-lite.
+ *   혼잡(503)·타임아웃이면 응답이 빠른 gemini-3.6-flash(thinking 최소)로 한 번만 다시 시도한다.
+ *   3.8-flash는 실측 20초 이상이라 폴백에서도 뺐다. 최악의 대기는 기본 6초 + 폴백 15초 ≈ 20초
  * - 구조화 출력: responseMimeType 'application/json' + responseJsonSchema (zod 스키마에서 생성)
- * - thinkingLevel LOW (단순 추출)
  */
-export const GEMINI_MODEL = 'gemini-3.5-flash-lite'
+export interface ModelPlan {
+  model: string
+  timeoutMs: number
+  thinkingLevel: ThinkingLevel
+}
+export const PRIMARY: ModelPlan = { model: 'gemini-3.5-flash-lite', timeoutMs: 6_000, thinkingLevel: ThinkingLevel.LOW }
 /** 기본 모델이 붐비거나(503) 느릴 때 한 번만 다시 시도하는 모델 */
-export const GEMINI_FALLBACK_MODEL = 'gemini-3.8-flash'
-export const SCAN_TIMEOUT_MS = 15_000
-export const FALLBACK_TIMEOUT_MS = 25_000
+export const FALLBACK: ModelPlan = { model: 'gemini-3.6-flash', timeoutMs: 15_000, thinkingLevel: ThinkingLevel.MINIMAL }
 
 const int = z.number().int()
 export const receiptScanSchema = z.object({
@@ -56,6 +59,9 @@ export const receiptJsonSchema = z.toJSONSchema(receiptScanSchema, {
 export const SCAN_PROMPT = `이 사진은 여행 중 받은 영수증이다 (대부분 일본어). 다음 규칙으로 JSON을 채워라.
 - 금액은 모두 영수증 통화의 정수. 쉼표·¥·円 기호는 빼고 숫자만.
 - items: 실제로 산 품목 줄만. 각 줄의 amount는 그 줄의 최종 금액(단가×수량)이다.
+  - 결제·거래 정보 줄은 품목이 아니다: 売上, 取引内容, 取引区分, 支払区分, 一括, 分割, 承認番号, 伝票番号, 端末番号,
+    カード, クレジット, 現金, 電子マネー, ポイント, 小計, 合計, お預り, お釣り 등은 items에 넣지 않는다.
+  - 품목이 적혀 있지 않은 카드 전표·결제 영수증이면 items는 빈 배열로 두고 total만 채운다.
 - adjustments: 품목 합계에서 실제 결제 합계로 가기 위해 더하거나 빼는 줄만 넣는다.
   - 外税/消費税가 품목 금액에 더해지는 경우 → kind "tax", 양수.
   - 値引/割引/クーポン → kind "discount", 음수.
@@ -83,8 +89,11 @@ function retryable(e: unknown): boolean {
   return status === undefined || status >= 500
 }
 
-export function geminiScanner(client: GeminiLike, timeoutMs = SCAN_TIMEOUT_MS): Scanner {
-  const call = (jpeg: Uint8Array, model: string, ms: number) =>
+export function geminiScanner(
+  client: GeminiLike,
+  plan: { primary: ModelPlan; fallback: ModelPlan } = { primary: PRIMARY, fallback: FALLBACK },
+): Scanner {
+  const call = (jpeg: Uint8Array, { model, timeoutMs, thinkingLevel }: ModelPlan) =>
     client.models.generateContent({
       model,
       contents: [
@@ -104,9 +113,9 @@ export function geminiScanner(client: GeminiLike, timeoutMs = SCAN_TIMEOUT_MS): 
       config: {
         responseMimeType: 'application/json',
         responseJsonSchema: receiptJsonSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        thinkingConfig: { thinkingLevel },
         temperature: 0,
-        abortSignal: AbortSignal.timeout(ms),
+        abortSignal: AbortSignal.timeout(timeoutMs),
       },
     })
 
@@ -114,11 +123,11 @@ export function geminiScanner(client: GeminiLike, timeoutMs = SCAN_TIMEOUT_MS): 
     let res
     try {
       try {
-        res = await call(jpeg, GEMINI_MODEL, timeoutMs)
+        res = await call(jpeg, plan.primary)
       } catch (e) {
         if (!retryable(e)) throw e
         console.error('gemini retry with fallback', statusOf(e) ?? '', (e as Error)?.message?.slice(0, 120))
-        res = await call(jpeg, GEMINI_FALLBACK_MODEL, FALLBACK_TIMEOUT_MS)
+        res = await call(jpeg, plan.fallback)
       }
     } catch (e) {
       const status = statusOf(e)

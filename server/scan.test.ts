@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ReceiptScan } from '../src/lib/receipt'
-import { GEMINI_FALLBACK_MODEL, GEMINI_MODEL, geminiScanner, receiptJsonSchema, type GeminiLike } from './scan'
+import { FALLBACK, PRIMARY, SCAN_PROMPT, geminiScanner, receiptJsonSchema, type GeminiLike } from './scan'
 
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
 const good: ReceiptScan = {
@@ -43,7 +43,7 @@ describe('geminiScanner', () => {
       contents: { parts: { inlineData?: { mimeType: string; data: string }; text?: string }[] }[]
       config: Record<string, unknown>
     }
-    expect(req.model).toBe(GEMINI_MODEL)
+    expect(req.model).toBe(PRIMARY.model)
     expect(req.contents[0].parts[0].inlineData).toEqual({
       mimeType: 'image/jpeg',
       data: Buffer.from(JPEG).toString('base64'),
@@ -69,7 +69,9 @@ describe('geminiScanner', () => {
       return reply(JSON.stringify(good))
     })
     expect(await geminiScanner(client)(JPEG)).toEqual({ ok: true, scan: good })
-    expect(calls.map((c) => c.model)).toEqual([GEMINI_MODEL, GEMINI_FALLBACK_MODEL])
+    expect(calls.map((c) => c.model)).toEqual([PRIMARY.model, FALLBACK.model])
+    // 폴백은 thinking 최소로 빨리 끝낸다
+    expect((calls[1].config as Record<string, unknown>).thinkingConfig).toEqual({ thinkingLevel: 'MINIMAL' })
 
     // 429는 다시 시도하지 않는다 (한도를 더 쓰지 않게)
     const limited = mock(() => {
@@ -77,6 +79,20 @@ describe('geminiScanner', () => {
     })
     await geminiScanner(limited.client)(JPEG)
     expect(limited.calls).toHaveLength(1)
+  })
+
+  it('최악의 대기 시간(기본 + 폴백 타임아웃)은 20초 안팎', () => {
+    expect(PRIMARY.timeoutMs + FALLBACK.timeoutMs).toBeLessThanOrEqual(21_000)
+    expect(FALLBACK.timeoutMs).toBe(15_000)
+  })
+
+  it('프롬프트: 결제·거래 구분 줄(売上 등)은 품목에서 뺀다', () => {
+    for (const w of ['売上', '支払区分', '承認番号', 'items는 빈 배열']) expect(SCAN_PROMPT).toContain(w)
+  })
+
+  it('품목 없이 합계만 있는 카드 전표는 ok (합계만 채움)', async () => {
+    const slip = { ...good, store: null, items: [], adjustments: [], total: 1710 }
+    expect(await geminiScanner(mock(() => reply(JSON.stringify(slip))).client)(JPEG)).toEqual({ ok: true, scan: slip })
   })
 
   it('400(이미지 문제) → unreadable, 그 밖의 오류·타임아웃 → network', async () => {

@@ -47,14 +47,38 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   const [receiptUrl, setReceiptUrl] = useState(initial?.receiptUrl)
   const [scanState, setScanState] = useState<'idle' | 'scanning' | 'done' | 'failed'>('idle')
   const [scanMsg, setScanMsg] = useState('')
+  /** 인식만 실패했을 때 같은 사진으로 다시 인식할 경로 (사진을 못 올렸으면 null) */
+  const [retryPath, setRetryPath] = useState<string | null>(null)
+  /** 연타 방지: state 반영 전 두 번째 탭도 막는다 */
+  const scanBusy = useRef(false)
   const [saving, setSaving] = useState(false)
   const cameraRef = useRef<HTMLInputElement>(null)
   const galleryRef = useRef<HTMLInputElement>(null)
 
   async function onFile(file: File | undefined) {
-    if (!file) return
+    if (!file || scanBusy.current) return
+    scanBusy.current = true
+    try {
+      await uploadAndScan(file)
+    } finally {
+      scanBusy.current = false
+    }
+  }
+
+  async function retryScan() {
+    if (!retryPath || scanBusy.current) return
+    scanBusy.current = true
+    try {
+      await scan(retryPath)
+    } finally {
+      scanBusy.current = false
+    }
+  }
+
+  async function uploadAndScan(file: File) {
     setScanState('scanning')
     setScanMsg('')
+    setRetryPath(null)
     let jpeg: Blob
     try {
       jpeg = await resizeToJpeg(file)
@@ -73,12 +97,21 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
     }
     setReceiptPath(upload.path)
     setReceiptUrl(upload.url)
+    await scan(upload.path)
+  }
+
+  async function scan(path: string) {
+    setScanState('scanning')
+    setScanMsg('')
+    setRetryPath(null)
     const result = await api
-      .scanReceipt(trip.id, upload.path)
+      .scanReceipt(trip.id, path)
       .catch(() => ({ ok: false as const, reason: 'network' as const }))
     if (!result.ok) {
       setScanState('failed')
       setScanMsg(SCAN_FAIL_MESSAGE[result.reason])
+      // 키가 없으면(unavailable) 다시 해도 소용없다
+      if (result.reason !== 'unavailable') setRetryPath(path)
       return
     }
     const d = scanToDraft(result.scan, participants.length ? participants : allIds, newId)
@@ -202,10 +235,10 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         {/* 영수증 */}
         <Card className="space-y-3">
           <div className="flex gap-2">
-            <Button variant="outline" className="flex-1" onClick={() => cameraRef.current?.click()}>
+            <Button variant="outline" className="flex-1" disabled={scanState === 'scanning'} onClick={() => cameraRef.current?.click()}>
               📷 영수증 촬영
             </Button>
-            <Button variant="outline" className="flex-1" onClick={() => galleryRef.current?.click()}>
+            <Button variant="outline" className="flex-1" disabled={scanState === 'scanning'} onClick={() => galleryRef.current?.click()}>
               🖼 갤러리
             </Button>
           </div>
@@ -232,6 +265,11 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
             >
               {scanMsg}
             </p>
+          )}
+          {scanState === 'failed' && retryPath && (
+            <Button variant="outline" className="w-full" onClick={retryScan}>
+              다시 인식
+            </Button>
           )}
           <p className="text-xs text-slate-400">
             영수증 인식은 Google Gemini 무료 버전을 써요. 사진이 Google 서비스 개선에 쓰일 수 있어요.
