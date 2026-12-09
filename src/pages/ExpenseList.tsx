@@ -1,0 +1,100 @@
+import { Link } from 'react-router-dom'
+import { Card, TopBar } from '../components/ui'
+import { formatMoney } from '../lib/money'
+import { expenseSharesKrw } from '../lib/settle'
+import { expenseShares } from '../lib/split'
+import { shareInvite } from '../share'
+import { useTrip } from './tripCtx'
+
+const DOW = ['일', '월', '화', '수', '목', '금', '토']
+function dateLabel(d: string) {
+  const [y, m, day] = d.split('-').map(Number)
+  return `${m}월 ${day}일 (${DOW[new Date(y, m - 1, day).getDay()]})`
+}
+
+export default function ExpenseList() {
+  const { trip, expenses, me, setMe } = useTrip()
+  const order = trip.members.map((m) => m.id)
+  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
+
+  const sorted = [...expenses].sort((a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt))
+  const byDate = new Map<string, typeof sorted>()
+  for (const e of sorted) byDate.set(e.date, [...(byDate.get(e.date) ?? []), e])
+
+  let myTotalKrw = 0
+  for (const e of expenses) myTotalKrw += expenseSharesKrw(e, trip)[me] ?? 0
+
+  return (
+    <>
+      <TopBar
+        title={trip.name}
+        left={
+          <button className="text-sm text-slate-500" onClick={() => setMe(null)}>
+            {nameOf(me)} ▾
+          </button>
+        }
+        right={
+          <button className="text-sm font-semibold text-teal-700" onClick={() => shareInvite(trip.id, trip.name)}>
+            초대
+          </button>
+        }
+      />
+      <main className="space-y-4 p-4">
+        <Card className="flex items-center justify-between">
+          <div>
+            <p className="text-xs text-slate-500">내가 쓴 돈 (원화 환산)</p>
+            <p className="text-xl font-bold">{formatMoney(myTotalKrw, 'KRW')}</p>
+          </div>
+          <p className="text-xs text-slate-500">지출 {expenses.length}건</p>
+        </Card>
+
+        {sorted.length === 0 && (
+          <p className="py-10 text-center text-slate-500">
+            아직 지출이 없어요.
+            <br />
+            결제하면 영수증을 찍어 올려 주세요.
+          </p>
+        )}
+
+        {[...byDate].map(([date, list]) => (
+          <section key={date}>
+            <h2 className="mb-2 px-1 text-sm font-semibold text-slate-500">{dateLabel(date)}</h2>
+            <ul className="divide-y divide-slate-100 overflow-hidden rounded-2xl bg-white shadow-sm">
+              {list.map((e) => {
+                const mine = expenseShares(e, order)[me] ?? 0
+                return (
+                  <li key={e.id}>
+                    <Link to={`e/${e.id}`} className="flex items-center gap-3 px-4 py-3 active:bg-slate-50">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-medium">
+                          {e.store || '(가게명 없음)'}
+                          {e.receiptUrl && <span className="ml-1 text-xs text-slate-400">🧾</span>}
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          {nameOf(e.payerId)} 결제 ·{' '}
+                          {e.split.kind === 'items' ? '품목별' : `${e.participantIds.length}명 N빵`}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <p className="font-semibold">{formatMoney(e.amount, e.currency)}</p>
+                        <p className={`text-xs ${mine ? 'text-teal-700' : 'text-slate-400'}`}>
+                          내 몫 {formatMoney(mine, e.currency)}
+                        </p>
+                      </div>
+                    </Link>
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
+        ))}
+      </main>
+      <Link
+        to="new"
+        className="fixed bottom-20 right-[max(1rem,calc(50vw-14rem+1rem))] z-20 rounded-full bg-teal-700 px-5 py-3.5 font-semibold text-white shadow-lg active:bg-teal-800"
+      >
+        + 지출
+      </Link>
+    </>
+  )
+}
