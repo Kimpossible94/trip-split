@@ -130,8 +130,10 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     if (m === 'POST') {
       const p = newTripSchema.safeParse(await readJson(req))
       if (!p.success) return res.fail(400, '여행 이름과 내 이름(20자까지)을 확인해 주세요')
+      const exists = () => res.fail(409, '여행방은 하나만 만들 수 있어요')
+      if ((await deps.repo.listTrips()).length > 0) return exists()
       const trip = { id: deps.newId(), name: p.data.name }
-      await deps.repo.insertTrip(trip)
+      if ((await deps.repo.insertTrip(trip)) === 'exists') return exists()
       if (p.data.adminName) await deps.repo.insertMember(trip.id, { id: deps.newId(), name: p.data.adminName }, true)
       return res.json(await deps.repo.getTrip(trip.id), 201)
     }
@@ -264,9 +266,13 @@ async function redeemInvite(req: Request, deps: Deps, res: Res): Promise<Respons
   const used = await deps.repo.consumeInvite(sha256hex(p.data.token), now)
   if (!used) return bad()
 
-  // 이 브라우저의 이전 멤버 세션은 끊는다
-  const prev = verifySession(deps.config.sessionSecret, 'member', parseCookies(req.headers.get('cookie'))[MEMBER_COOKIE])
+  // 이 브라우저의 이전 세션은 끊는다. 관리자 세션도 끊어서 친구 화면에 관리 기능이 남지 않게 한다
+  const cookies = parseCookies(req.headers.get('cookie'))
+  const prev = verifySession(deps.config.sessionSecret, 'member', cookies[MEMBER_COOKIE])
   if (prev && UUID_RE.test(prev)) await deps.repo.revokeSession(prev, now)
+  const prevAdmin = verifySession(deps.config.sessionSecret, 'admin', cookies[ADMIN_COOKIE])
+  if (prevAdmin && UUID_RE.test(prevAdmin)) await deps.repo.revokeSession(prevAdmin, now)
+  if (cookies[ADMIN_COOKIE] !== undefined) res.cookies.push(setCookie(ADMIN_COOKIE, '', 0))
 
   const id = deps.newId()
   await deps.repo.insertSession({

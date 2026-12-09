@@ -11,8 +11,12 @@ export interface TripSummary {
   memberCount: number
 }
 
+/** 초대 링크 상태. none: 링크가 없음 (관리자 본인 멤버) */
+export type InviteState = 'pending' | 'used' | 'expired' | 'none'
+
 export interface MemberStatus extends Member {
   isAdmin: boolean
+  inviteState: InviteState
   /** 아직 안 쓴, 만료 전 초대가 있으면 그 만료 시각 */
   inviteExpiresAt: string | null
   /** 살아 있는 세션 수 (입장했는지) */
@@ -33,7 +37,8 @@ export interface SessionRecord {
  * DB 접근. 지출·멤버 메서드는 tripId를 받아 그 방 안에서만 동작해야 한다.
  */
 export interface Repo {
-  insertTrip(trip: Omit<Trip, 'members' | 'adminMemberId'>): Promise<void>
+  /** 여행방이 이미 있으면(전체 1개 제한) 'exists' */
+  insertTrip(trip: Omit<Trip, 'members' | 'adminMemberId'>): Promise<void | 'exists'>
   listTrips(): Promise<TripSummary[]>
   /** 멤버는 position 순서 */
   getTrip(tripId: string): Promise<Trip | null>

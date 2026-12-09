@@ -5,9 +5,10 @@ export const MEMBER_COOKIE = 'ts_member'
 
 const MIN = 60_000
 const DAY = 24 * 60 * MIN
+const HOUR = 60 * MIN
 export const ADMIN_SESSION_MS = 7 * DAY
 export const MEMBER_SESSION_MS = 60 * DAY
-export const INVITE_MS = 7 * DAY
+export const INVITE_MS = 24 * HOUR
 export const LOCK_MS = 15 * MIN
 export const MAX_FAILS = 5
 
@@ -62,6 +63,17 @@ export function parseCookies(header: string | null): Record<string, string> {
 }
 
 /** maxAgeMs = 0 이면 지운다 */
+/** 초대 링크 상태 (관리 화면 표시용). 대기 중일 때만 만료 시각을 준다 */
+export function inviteStatus(
+  invite: { expiresAt: Date; usedAt: Date | null } | null | undefined,
+  now: Date,
+): { inviteState: 'pending' | 'used' | 'expired' | 'none'; inviteExpiresAt: string | null } {
+  if (!invite) return { inviteState: 'none', inviteExpiresAt: null }
+  if (invite.usedAt) return { inviteState: 'used', inviteExpiresAt: null }
+  if (invite.expiresAt <= now) return { inviteState: 'expired', inviteExpiresAt: null }
+  return { inviteState: 'pending', inviteExpiresAt: invite.expiresAt.toISOString() }
+}
+
 export function setCookie(name: string, value: string, maxAgeMs: number): string {
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`
 }

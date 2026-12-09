@@ -22,6 +22,9 @@ create table if not exists public.members (
   created_at timestamptz not null default now(),
   unique (trip_id, name)
 );
+-- 여행방은 전체에서 1개만 (상수 식 unique index)
+create unique index if not exists trips_single on public.trips ((true));
+
 create index if not exists members_trip_idx on public.members (trip_id, position);
 create unique index if not exists members_one_admin_per_trip on public.members (trip_id) where is_admin;
 

@@ -1,7 +1,7 @@
 import { createClient, type SupabaseClient, type SupabaseClientOptions } from '@supabase/supabase-js'
 import ws from 'ws'
 import type { Member, Trip } from '../src/lib/types.js'
-import { newToken } from './auth.js'
+import { inviteStatus, newToken } from './auth.js'
 import { readServerConfig } from './config.js'
 import type { Deps, MemberStatus, ReceiptStore, Repo, SessionRecord, StoredExpense, TripSummary } from './ports.js'
 import { fetchJpyKrwRate } from './rate.js'
@@ -64,7 +64,10 @@ function check<T>(r: { data: T; error: PgError }): T {
 export function supabaseRepo(db: SupabaseClient): Repo {
   return {
     async insertTrip(trip) {
-      check(await db.from('trips').insert({ id: trip.id, name: trip.name }))
+      const r = await db.from('trips').insert({ id: trip.id, name: trip.name })
+      // trips_single unique index: 동시에 두 번 만들어도 하나만 남는다
+      if (r.error?.code === '23505') return 'exists'
+      check(r)
     },
     async listTrips() {
       const rows = check(
@@ -150,11 +153,9 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       const invites = check(
         await db
           .from('invites')
-          .select('member_id,expires_at')
+          .select('member_id,expires_at,used_at')
           .in('member_id', ids)
-          .is('used_at', null)
-          .gt('expires_at', nowIso)
-          .returns<{ member_id: string; expires_at: string }[]>(),
+          .returns<{ member_id: string; expires_at: string; used_at: string | null }[]>(),
       )
       const sessions = check(
         await db
@@ -165,12 +166,17 @@ export function supabaseRepo(db: SupabaseClient): Repo {
           .gt('expires_at', nowIso)
           .returns<{ member_id: string }[]>(),
       )
+      // 재발급하면 이전 링크는 지워지므로 멤버마다 링크는 많아야 하나
+      const inviteOf = (memberId: string) => {
+        const i = (invites ?? []).find((x) => x.member_id === memberId)
+        return inviteStatus(i && { expiresAt: new Date(i.expires_at), usedAt: i.used_at ? new Date(i.used_at) : null }, now)
+      }
       return (members ?? []).map(
         (m): MemberStatus => ({
           id: m.id,
           name: m.name,
           isAdmin: m.is_admin,
-          inviteExpiresAt: (invites ?? []).find((i) => i.member_id === m.id)?.expires_at ?? null,
+          ...inviteOf(m.id),
           activeSessions: (sessions ?? []).filter((s) => s.member_id === m.id).length,
         }),
       )

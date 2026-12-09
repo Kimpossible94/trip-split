@@ -1,7 +1,7 @@
 // 테스트용 메모리 구현. Supabase 구현과 같은 규칙(지출·멤버 접근은 tripId 범위)을 따른다.
 import type { ScanResult } from '../src/lib/receipt.js'
 import type { Member } from '../src/lib/types.js'
-import type { SessionKind } from './auth.js'
+import { inviteStatus, type SessionKind } from './auth.js'
 import type { Deps, ReceiptStore, Repo, StoredExpense } from './ports.js'
 
 interface MemberRow extends Member {
@@ -54,6 +54,7 @@ export function memoryDeps() {
     [...members.values()].filter((m) => m.tripId === tripId).sort((a, b) => a.position - b.position)
 
   const repo: Repo = {
+    // 전체 1개 제한은 핸들러(listTrips)가 검사한다. 테스트에서 다른 방 격리를 확인하려고 여기서는 막지 않는다
     async insertTrip(t) {
       trips.set(t.id, { id: t.id, name: t.name, createdAt: ++seq })
     },
@@ -96,14 +97,15 @@ export function memoryDeps() {
       return true
     },
     async memberStatuses(tripId, now) {
+      const inviteOf = (memberId: string, now: Date) => {
+        const i = [...invites.values()].find((x) => x.memberId === memberId)
+        return inviteStatus(i && { expiresAt: i.expiresAt, usedAt: i.usedAt }, now)
+      }
       return tripMembers(tripId).map((m) => ({
         id: m.id,
         name: m.name,
         isAdmin: m.isAdmin,
-        inviteExpiresAt:
-          [...invites.values()]
-            .find((i) => i.memberId === m.id && !i.usedAt && i.expiresAt > now)
-            ?.expiresAt.toISOString() ?? null,
+        ...inviteOf(m.id, now),
         activeSessions: [...sessions.values()].filter((s) => s.memberId === m.id && !s.revokedAt && s.expiresAt > now)
           .length,
       }))
