@@ -2,7 +2,7 @@
  * 화면이 쓰는 데이터 계층. 모든 읽기·쓰기는 /api를 거친다 (브라우저 → Supabase 직접 접근 없음).
  * 인증은 httpOnly 쿠키라 JS에서 토큰을 다루지 않는다.
  */
-import type { Expense, Member, Trip } from '../lib/types'
+import type { Expense, Member, Payment, Trip } from '../lib/types'
 
 export class ApiError extends Error {
   readonly status: number
@@ -59,7 +59,7 @@ export interface Invite {
 
 export interface RateInfo {
   krwPerJpyE4: number | null
-  source: 'api' | 'last' | null
+  source: 'api' | 'cache' | 'last' | null
   date: string | null
 }
 
@@ -85,7 +85,8 @@ export const api = {
 
   // 여행방 (관리자 또는 멤버)
   getTrip: (tripId: string) => request<Trip>('GET', t(tripId)),
-  getRate: (tripId: string) => request<RateInfo>('GET', `${t(tripId)}/rate`),
+  /** 그 날짜의 환율 (지난 날짜는 서버 캐시) */
+  getRate: (tripId: string, date: string) => request<RateInfo>('GET', `${t(tripId)}/rate?date=${encodeURIComponent(date)}`),
   listExpenses: (tripId: string) => request<Expense[]>('GET', `${t(tripId)}/expenses`),
 
   saveExpense(tripId: string, expense: Expense): Promise<Expense> {
@@ -99,6 +100,7 @@ export const api = {
       amount: e.amount,
       currency: e.currency,
       krwPerJpyE4: e.krwPerJpyE4,
+      rateManual: !!e.rateManual,
       participantIds: e.participantIds,
       split: e.split,
       receiptPath: e.receiptPath,
@@ -116,6 +118,14 @@ export const api = {
   kickScans: (tripId: string) => request<{ claimed: number }>('POST', `${t(tripId)}/scans/kick`),
 
   /** 확인 필요인 지출을 같은 사진으로 다시 분석 */
+  listPayments: (tripId: string) => request<Payment[]>('GET', `${t(tripId)}/payments`),
+  /** '보냈어요': 화면에 보인 남은 송금 그대로. 그사이 정산이 바뀌었으면 409 */
+  sendPayment: (tripId: string, p: { fromId: string; toId: string; amountKrw: number }) =>
+    request<Payment>('POST', `${t(tripId)}/payments`, p),
+  receivePayment: (tripId: string, id: string) => request<void>('POST', `${t(tripId)}/payments/${id}/receive`),
+  unreceivePayment: (tripId: string, id: string) => request<void>('POST', `${t(tripId)}/payments/${id}/unreceive`),
+  cancelPayment: (tripId: string, id: string) => request<void>('DELETE', `${t(tripId)}/payments/${id}`),
+
   rescanExpense: (tripId: string, expenseId: string) =>
     request<void>('POST', `${t(tripId)}/expenses/${id(expenseId)}/rescan`),
 }

@@ -1,8 +1,8 @@
 import { Link } from 'react-router-dom'
 import InstallHint from '../components/InstallHint'
-import { Card } from '../components/ui'
+import { Amount, Card } from '../components/ui'
 import { formatMoney } from '../lib/money'
-import { expenseSharesKrw, settlementOrder } from '../lib/settle'
+import { dayTotals, expenseSharesKrw, settlementOrder } from '../lib/settle'
 import { expenseShares } from '../lib/split'
 import { isCounted, type Expense } from '../lib/types'
 import { useTrip } from './tripCtx'
@@ -22,6 +22,7 @@ export default function ExpenseList() {
   const byDate = new Map<string, typeof sorted>()
   for (const e of sorted) byDate.set(e.date, [...(byDate.get(e.date) ?? []), e])
 
+  const days = dayTotals(trip, expenses, me)
   let myTotalKrw = 0
   let totalKrw = 0
   for (const e of expenses.filter(isCounted)) {
@@ -32,14 +33,14 @@ export default function ExpenseList() {
 
   return (
     <>
-      <main className="space-y-4 p-4 pb-24">
+      <main className="space-y-5 px-4 pt-4 pb-28">
         <InstallHint />
-        <Card className="flex items-center justify-between">
-          <div>
-            <p className="text-xs text-slate-500">{me ? '내가 쓴 돈' : '전체 지출'} (원화 환산)</p>
-            <p className="text-xl font-bold">{formatMoney(me ? myTotalKrw : totalKrw, 'KRW')}</p>
-          </div>
-          <p className="text-xs text-slate-500">지출 {expenses.length}건</p>
+        <Card>
+          <p className="text-sm text-slate-500">{me ? '내가 쓴 돈' : '전체 지출'}</p>
+          <Amount className="mt-1 block text-3xl">{formatMoney(me ? myTotalKrw : totalKrw, 'KRW')}</Amount>
+          <p className="mt-2 text-xs text-slate-400">
+            {me && `전체 ${formatMoney(totalKrw, 'KRW')} · `}지출 {expenses.length}건 · 원화 환산
+          </p>
         </Card>
 
         {sorted.length === 0 && (
@@ -52,26 +53,39 @@ export default function ExpenseList() {
 
         {[...byDate].map(([date, list]) => (
           <section key={date}>
-            <h2 className="mb-2 px-1 text-sm font-semibold text-slate-500">{dateLabel(date)}</h2>
-            <ul className="divide-y divide-slate-100 overflow-hidden rounded-2xl bg-white shadow-sm">
+            <div className="mb-2 flex items-baseline justify-between px-1">
+              <h2 className="text-sm font-semibold text-slate-700">{dateLabel(date)}</h2>
+              {days.get(date) && (
+                <p className="text-xs tabular-nums text-slate-500">
+                  {formatMoney(days.get(date)!.totalKrw, 'KRW')}
+                  {me && (
+                    <>
+                      {' · '}
+                      <span className="font-semibold text-teal-700">내 몫 {formatMoney(days.get(date)!.mineKrw, 'KRW')}</span>
+                    </>
+                  )}
+                </p>
+              )}
+            </div>
+            <ul className="divide-y divide-slate-100 overflow-hidden rounded-3xl bg-white shadow-sm ring-1 ring-slate-900/5">
               {list.map((e) => {
                 const mine = me && isCounted(e) ? (expenseShares(e, order)[me] ?? 0) : null
                 return (
                   <li key={e.id}>
-                    <Link to={`e/${e.id}`} className="flex items-center gap-3 px-4 py-3 active:bg-slate-50">
+                    <Link to={`e/${e.id}`} className="flex items-center gap-3 px-5 py-4 active:bg-slate-50">
                       <div className="min-w-0 flex-1">
                         <p className="truncate font-medium">
                           {e.store || '(가게명 없음)'}
                           {e.receiptUrl && <span className="ml-1 text-xs text-slate-400">🧾</span>}
                           <StatusBadge e={e} />
                         </p>
-                        <p className="text-xs text-slate-500">
+                        <p className="mt-0.5 text-xs text-slate-500">
                           {nameOf(e.payerId)} 결제 ·{' '}
                           {e.split.kind === 'items' ? '품목별' : `${e.participantIds.length}명 N빵`}
                         </p>
                       </div>
                       <div className="text-right">
-                        <p className={`font-semibold ${e.amount === null ? 'text-sm text-slate-400' : ''}`}>
+                        <p className={`font-semibold tabular-nums ${e.amount === null ? 'text-sm text-slate-400' : ''}`}>
                           {e.amount === null
                             ? e.scanStatus === 'needs_review'
                               ? '금액 입력 필요'
@@ -79,7 +93,7 @@ export default function ExpenseList() {
                             : formatMoney(e.amount, e.currency)}
                         </p>
                         {mine !== null && (
-                          <p className={`text-xs ${mine ? 'text-teal-700' : 'text-slate-400'}`}>
+                          <p className={`mt-0.5 text-xs tabular-nums ${mine ? 'text-teal-700' : 'text-slate-400'}`}>
                             내 몫 {formatMoney(mine, e.currency)}
                           </p>
                         )}

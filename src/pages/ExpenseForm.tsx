@@ -1,19 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { api } from '../api'
-import { Button, Card, Chip, Field, Segmented, TopBar, inputCls } from '../components/ui'
+import { api, type RateInfo } from '../api'
+import { Amount, Button, Card, Chip, Field, Segmented, SectionTitle, TopBar, inputCls } from '../components/ui'
 import { newId } from '../lib/id'
 import { resizeToJpeg } from '../lib/image'
 import { formatMoney, formatRate, parseRate, toKrw } from '../lib/money'
 import { SCAN_FAIL_MESSAGE, scanToDraft } from '../lib/receipt'
-import { isCounted } from '../lib/types'
 import { expenseShares } from '../lib/split'
-import type { Currency, Expense, ExpenseItem, Shares } from '../lib/types'
+import { isCounted, type Currency, type Expense, type ExpenseItem, type Shares } from '../lib/types'
 import { useTrip } from './tripCtx'
 
 const today = () => new Date().toLocaleDateString('sv-SE')
 const digits = (s: string) => s.replace(/[^\d]/g, '')
 const toInt = (s: string) => (s === '' ? NaN : Number(s))
+const md = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`
 
 export default function ExpenseFormRoute() {
   const { expenseId } = useParams()
@@ -24,12 +24,21 @@ export default function ExpenseFormRoute() {
 }
 
 type ItemDraft = Omit<ExpenseItem, 'amount'> & { amount: string }
+const toDraft = (items: ExpenseItem[]): ItemDraft[] => items.map((i) => ({ ...i, amount: String(i.amount) }))
+
+/** 자동 환율 안내 문구 */
+function rateNoteOf(r: RateInfo, date: string): string {
+  if (!r.krwPerJpyE4) return '환율을 가져오지 못했어요. 직접 입력해 주세요'
+  if (r.source === 'last') return '그날 환율을 가져오지 못해 이 여행방에서 마지막으로 쓴 환율을 넣었어요'
+  if (r.date && r.date !== date) return `${md(date)}은 공표 환율이 없어 ${md(r.date)} 환율이에요 (Frankfurter)`
+  return `${md(date)} 환율이에요 (Frankfurter)`
+}
 
 function ExpenseForm({ initial }: { initial?: Expense }) {
   const { trip, me, reload } = useTrip()
   const nav = useNavigate()
   const allIds = trip.members.map((m) => m.id)
-  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '?'
+  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '삭제된 멤버'
 
   const [payerId, setPayerId] = useState(initial?.payerId ?? me ?? allIds[0] ?? '')
   const [store, setStore] = useState(initial?.store ?? '')
@@ -37,12 +46,23 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   const [amount, setAmount] = useState(initial?.amount != null ? String(initial.amount) : '')
   const [currency, setCurrency] = useState<Currency>(initial?.currency ?? 'JPY')
   const [rate, setRate] = useState(initial?.krwPerJpyE4 ? formatRate(initial.krwPerJpyE4) : '')
-  const [rateNote, setRateNote] = useState(initial?.krwPerJpyE4 ? '이 지출에 저장된 환율' : '')
-  const rateRequested = useRef(false)
+  /** 사람이 환율을 직접 고쳤는지 (고쳤으면 날짜가 바뀌어도 자동 환율로 바꾸지 않는다) */
+  const [rateManual, setRateManual] = useState(!!initial?.rateManual)
+  const [rateNote, setRateNote] = useState(
+    initial?.krwPerJpyE4 ? (initial.rateManual ? '직접 입력한 환율' : `${md(initial.date)} 환율`) : '',
+  )
+  /** '자동 환율로' 누를 때마다 바뀌어 다시 불러오게 한다 */
+  const [rateKey, setRateKey] = useState(0)
+  const rateReq = useRef(0)
   const [participants, setParticipants] = useState<string[]>(initial?.participantIds ?? allIds)
   const [mode, setMode] = useState<'equal' | 'items'>(initial?.split.kind ?? 'equal')
-  const [items, setItems] = useState<ItemDraft[]>(
-    initial?.split.kind === 'items' ? initial.split.items.map((i) => ({ ...i, amount: String(i.amount) })) : [],
+  // 분석이 끝난 지출이면 영수증 품목을 바로 보여 준다 (N빵인 동안은 모두 참여자 전원)
+  const [items, setItems] = useState<ItemDraft[]>(() =>
+    initial?.split.kind === 'items'
+      ? toDraft(initial.split.items)
+      : initial?.scanResult
+        ? toDraft(scanToDraft(initial.scanResult, initial.participantIds, newId).items)
+        : [],
   )
   const [receiptPath, setReceiptPath] = useState(initial?.receiptPath)
   const [receiptUrl, setReceiptUrl] = useState(initial?.receiptUrl)
@@ -95,31 +115,37 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
     }
   }
 
-  // 엔화인데 환율이 비어 있으면 서버에 물어 미리 채운다 (환율 API → 이 방의 마지막 환율). 직접 고칠 수 있다
+  // 엔화면 지출 날짜의 환율을 서버에 물어 채운다 (날짜를 바꾸면 다시). 직접 고친 환율은 건드리지 않는다
   useEffect(() => {
-    if (currency !== 'JPY' || rate || rateRequested.current) return
-    rateRequested.current = true
+    if (currency !== 'JPY' || rateManual) return
+    // 저장된 지출을 처음 열었을 때는 저장된 환율 그대로
+    if (rateKey === 0 && initial?.krwPerJpyE4 && initial.currency === 'JPY' && date === initial.date) return
+    const my = ++rateReq.current
     api
-      .getRate(trip.id)
+      .getRate(trip.id, date)
       .then((r) => {
-        if (!r.krwPerJpyE4) {
-          setRateNote('환율을 가져오지 못했어요. 직접 입력해 주세요')
-          return
-        }
-        setRate((cur) => cur || formatRate(r.krwPerJpyE4!))
-        setRateNote(r.source === 'api' ? `${r.date} 기준 환율 (ECB, Frankfurter)` : '이 여행방에서 마지막으로 쓴 환율')
+        if (my !== rateReq.current) return
+        if (r.krwPerJpyE4) setRate(formatRate(r.krwPerJpyE4))
+        setRateNote(rateNoteOf(r, date))
       })
-      .catch(() => setRateNote('환율을 가져오지 못했어요. 직접 입력해 주세요'))
-  }, [currency, rate, trip.id])
+      .catch(() => my === rateReq.current && setRateNote('환율을 가져오지 못했어요. 직접 입력해 주세요'))
+  }, [currency, rateManual, date, rateKey, trip.id, initial])
 
   const toggle = (list: string[], id: string) =>
     list.includes(id) ? list.filter((x) => x !== id) : allIds.filter((x) => x === id || list.includes(x))
 
+  /** N빵인 동안 품목의 먹은 사람은 참여자 전원으로 보인다 */
+  const membersOf = (it: ItemDraft) => (mode === 'equal' ? participants : it.memberIds)
+
+  /** 품목의 멤버 칩을 탭: N빵이었으면 지금 참여자로 품목을 채우고 품목별로 바꾼 뒤 그 사람만 켜고 끈다 */
+  function toggleItemMember(itemId: string, memberId: string) {
+    const base = mode === 'equal' ? items.map((it) => ({ ...it, memberIds: [...participants] })) : items
+    setItems(base.map((it) => (it.id === itemId ? { ...it, memberIds: toggle(it.memberIds, memberId) } : it)))
+    setMode('items')
+  }
+
   function changeMode(m: 'equal' | 'items') {
-    if (m === 'items' && items.length === 0 && initial?.scanResult) {
-      const d = scanToDraft(initial.scanResult, participants.length ? participants : allIds, newId)
-      setItems(d.items.map((i) => ({ ...i, amount: String(i.amount) })))
-    }
+    if (m === 'items' && mode === 'equal') setItems(items.map((it) => ({ ...it, memberIds: [...participants] })))
     setMode(m)
   }
 
@@ -142,7 +168,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   else if (mode === 'items') {
     if (items.length === 0) error = '품목을 추가해 주세요'
     else if (itemNs.some(Number.isNaN)) error = '품목 금액을 입력해 주세요'
-    else if (items.some((i) => i.memberIds.length === 0)) error = '먹은 사람이 없는 품목이 있어요'
+    else if (items.some((i) => i.memberIds.length === 0)) error = '나눌 사람이 없는 품목이 있어요'
   }
 
   let draft: Expense | null = null
@@ -156,6 +182,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
       amount: photoOnly ? null : amountN,
       currency,
       ...(rateE4 ? { krwPerJpyE4: rateE4 } : {}),
+      rateManual: currency === 'JPY' && rateManual,
       participantIds: participants,
       split:
         mode === 'items'
@@ -212,14 +239,25 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
           </button>
         }
       />
-      <main className="space-y-4 p-4 pb-28">
+      <main className="space-y-4 px-4 pt-4 pb-32">
         {/* 영수증 */}
         <Card className="space-y-3">
+          <SectionTitle>영수증</SectionTitle>
           <div className="flex gap-2">
-            <Button variant="outline" className="flex-1" disabled={upload === 'uploading'} onClick={() => cameraRef.current?.click()}>
-              📷 영수증 촬영
+            <Button
+              variant="outline"
+              className="flex-1"
+              disabled={upload === 'uploading'}
+              onClick={() => cameraRef.current?.click()}
+            >
+              📷 촬영
             </Button>
-            <Button variant="outline" className="flex-1" disabled={upload === 'uploading'} onClick={() => galleryRef.current?.click()}>
+            <Button
+              variant="outline"
+              className="flex-1"
+              disabled={upload === 'uploading'}
+              onClick={() => galleryRef.current?.click()}
+            >
               🖼 갤러리
             </Button>
           </div>
@@ -234,13 +272,13 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
           <input ref={galleryRef} type="file" accept="image/*" hidden onChange={(e) => onFile(e.target.files?.[0])} />
           {receiptUrl && (
             <a href={receiptUrl} target="_blank" rel="noreferrer" className="block">
-              <img src={receiptUrl} alt="영수증" className="max-h-48 w-full rounded-xl bg-slate-100 object-contain" />
+              <img src={receiptUrl} alt="영수증" className="max-h-56 w-full rounded-2xl bg-slate-100 object-contain" />
             </a>
           )}
           {upload === 'uploading' && <p className="text-sm text-slate-600">사진을 올리는 중…</p>}
           {uploadMsg && (
             <p
-              className={`rounded-xl p-3 text-sm ${
+              className={`rounded-2xl p-3.5 text-sm ${
                 upload === 'failed' ? 'bg-amber-50 text-amber-800' : 'bg-teal-50 text-teal-800'
               }`}
             >
@@ -253,13 +291,80 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
               {rescanning ? '다시 인식 요청 중…' : '다시 인식'}
             </Button>
           )}
-          <p className="text-xs text-slate-400">
+          <p className="text-xs leading-relaxed text-slate-400">
             영수증 인식은 Google Gemini 무료 버전을 써요. 사진이 Google 서비스 개선에 쓰일 수 있어요.
           </p>
         </Card>
 
-        {/* 기본 정보 */}
+        {/* 금액 */}
         <Card className="space-y-4">
+          <SectionTitle>금액 (영수증 합계)</SectionTitle>
+          <div className="flex items-center gap-3">
+            <input
+              className="min-w-0 flex-1 border-b-2 border-slate-200 bg-transparent pb-1 text-3xl font-bold tracking-tight tabular-nums outline-none placeholder:text-slate-300 focus:border-teal-600"
+              inputMode="numeric"
+              aria-label="금액"
+              value={amount ? Number(amount).toLocaleString('ko-KR') : ''}
+              onChange={(e) => setAmount(digits(e.target.value))}
+              placeholder={photoOnly ? '자동 분석' : '0'}
+            />
+            <div className="w-28 shrink-0">
+              <Segmented
+                value={currency}
+                onChange={setCurrency}
+                options={[
+                  { value: 'JPY', label: '엔' },
+                  { value: 'KRW', label: '원' },
+                ]}
+              />
+            </div>
+          </div>
+          {currency === 'JPY' && (
+            <div className="rounded-2xl bg-slate-50 p-3.5">
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-sm text-slate-500">1엔 =</span>
+                <input
+                  className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-2 text-base tabular-nums outline-none focus:border-teal-600"
+                  inputMode="decimal"
+                  aria-label="환율"
+                  value={rate}
+                  placeholder="9.12"
+                  onChange={(e) => {
+                    setRate(e.target.value.replace(/[^\d.]/g, ''))
+                    setRateManual(true)
+                    setRateNote('직접 입력한 환율 (날짜를 바꿔도 그대로)')
+                  }}
+                />
+                <span className="shrink-0 text-sm text-slate-500">원</span>
+                {rateE4 && !Number.isNaN(amountN) && (
+                  <span className="ml-auto text-sm font-semibold tabular-nums text-slate-700">
+                    ≈ {formatMoney(toKrw(amountN, 'JPY', rateE4), 'KRW')}
+                  </span>
+                )}
+              </div>
+              <p className="mt-2 text-xs text-slate-500">
+                {rateNote}
+                {rateManual ? (
+                  <button
+                    type="button"
+                    className="ml-2 font-semibold text-teal-700"
+                    onClick={() => {
+                      setRateManual(false)
+                      setRateKey((k) => k + 1)
+                    }}
+                  >
+                    날짜 환율로
+                  </button>
+                ) : (
+                  <> · 카드 명세서 환율과 다르면 고쳐 주세요</>
+                )}
+              </p>
+            </div>
+          )}
+        </Card>
+
+        {/* 기본 정보 */}
+        <Card className="space-y-5">
           <Field label="결제한 사람">
             <div className="flex flex-wrap gap-2">
               {trip.members.map((m) => (
@@ -275,53 +380,11 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
           <Field label="날짜">
             <input type="date" className={inputCls} value={date} onChange={(e) => setDate(e.target.value)} />
           </Field>
-          <Field label="금액 (영수증 합계)">
-            <div className="flex gap-2">
-              <input
-                className={inputCls}
-                inputMode="numeric"
-                value={amount}
-                onChange={(e) => setAmount(digits(e.target.value))}
-                placeholder="0"
-              />
-              <div className="w-36 shrink-0">
-                <Segmented
-                  value={currency}
-                  onChange={setCurrency}
-                  options={[
-                    { value: 'JPY', label: '엔' },
-                    { value: 'KRW', label: '원' },
-                  ]}
-                />
-              </div>
-            </div>
-          </Field>
-          {currency === 'JPY' && (
-            <Field
-              label="환율"
-              hint={
-                <>
-                  {rateNote}
-                  {rateE4 && !Number.isNaN(amountN) && ` · 원화 약 ${formatMoney(toKrw(amountN, 'JPY', rateE4), 'KRW')}`}
-                  <br />
-                  카드 명세서 환율과 다르면 고쳐 주세요.
-                </>
-              }
-            >
-              <div className="flex items-center gap-2">
-                <span className="shrink-0 text-slate-600">1엔 =</span>
-                <input
-                  className={inputCls}
-                  inputMode="decimal"
-                  value={rate}
-                  placeholder="9.12"
-                  onChange={(e) => setRate(e.target.value.replace(/[^\d.]/g, ''))}
-                />
-                <span className="shrink-0 text-slate-600">원</span>
-              </div>
-            </Field>
-          )}
-          <Field label="참여자">
+        </Card>
+
+        {/* 나누기 */}
+        <Card className="space-y-5">
+          <Field label="함께한 사람">
             <div className="flex flex-wrap gap-2">
               {trip.members.map((m) => (
                 <Chip
@@ -334,10 +397,6 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
               ))}
             </div>
           </Field>
-        </Card>
-
-        {/* 나누는 방식 */}
-        <Card className="space-y-4">
           <Segmented
             value={mode}
             onChange={changeMode}
@@ -346,103 +405,123 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
               { value: 'items', label: '품목별' },
             ]}
           />
-          {mode === 'items' && (
+          {(mode === 'items' || items.length > 0) && (
             <div className="space-y-3">
-              {items.map((it) => (
-                <div key={it.id} className="space-y-2 rounded-xl border border-slate-200 p-3">
-                  <div className="flex gap-2">
-                    <div className="min-w-0 flex-1">
-                      <input
-                        className={inputCls}
-                        value={it.name}
-                        placeholder="품목"
-                        onChange={(e) => updateItem(it.id, { name: e.target.value })}
-                      />
+              <p className="text-xs text-slate-500">
+                {mode === 'equal'
+                  ? '지금은 함께한 사람끼리 똑같이 나눠요. 품목에서 이름을 눌러 빼면 품목별로 바뀌어요.'
+                  : '품목마다 나눌 사람을 눌러 켜고 끄세요. 여러 명이면 그 품목을 똑같이 나눠요.'}
+              </p>
+              <ul className="space-y-2.5">
+                {items.map((it) => {
+                  const ms = membersOf(it)
+                  const n = toInt(it.amount)
+                  return (
+                    <li key={it.id} className="rounded-2xl border border-slate-200 p-3.5">
+                      <div className="flex items-start gap-2">
+                        <div className="min-w-0 flex-1">
+                          <input
+                            className="w-full bg-transparent font-medium outline-none placeholder:text-slate-300"
+                            value={it.name}
+                            placeholder="품목 이름"
+                            onChange={(e) => updateItem(it.id, { name: e.target.value })}
+                          />
+                          {(it.nameKo || it.quantity > 1) && (
+                            <p className="text-xs text-slate-500">
+                              {it.nameKo}
+                              {it.quantity > 1 && ` × ${it.quantity}`}
+                            </p>
+                          )}
+                        </div>
+                        <input
+                          className="w-24 shrink-0 rounded-lg bg-slate-50 px-2 py-1 text-right font-semibold tabular-nums outline-none focus:ring-2 focus:ring-teal-600/20"
+                          inputMode="numeric"
+                          aria-label="품목 금액"
+                          value={it.amount}
+                          placeholder="0"
+                          onChange={(e) => updateItem(it.id, { amount: digits(e.target.value) })}
+                        />
+                      </div>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        {trip.members.map((m) => (
+                          <Chip key={m.id} size="sm" active={ms.includes(m.id)} onClick={() => toggleItemMember(it.id, m.id)}>
+                            {m.name}
+                          </Chip>
+                        ))}
+                        {mode === 'items' && (
+                          <button
+                            type="button"
+                            className="ml-auto px-1 text-xs text-slate-400"
+                            onClick={() => setItems(items.filter((x) => x.id !== it.id))}
+                          >
+                            삭제
+                          </button>
+                        )}
+                      </div>
+                      {ms.length > 1 && !Number.isNaN(n) && n > 0 && (
+                        <p className="mt-1.5 text-xs text-slate-500">
+                          {ms.length}명이 나눠요 · 1인 약 {formatMoney(Math.floor(n / ms.length), currency)}
+                        </p>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+              {mode === 'items' && (
+                <>
+                  <Button
+                    variant="ghost"
+                    className="w-full"
+                    onClick={() =>
+                      setItems([...items, { id: newId(), name: '', quantity: 1, amount: '', memberIds: [...participants] }])
+                    }
+                  >
+                    + 품목 추가
+                  </Button>
+                  <dl className="space-y-1.5 rounded-2xl bg-slate-50 p-3.5 text-sm">
+                    <div className="flex justify-between">
+                      <dt className="text-slate-500">품목 합</dt>
+                      <dd className="tabular-nums">{formatMoney(itemSum, currency)}</dd>
                     </div>
-                    <div className="w-28 shrink-0">
-                      <input
-                        className={`${inputCls} text-right`}
-                        inputMode="numeric"
-                        value={it.amount}
-                        placeholder="0"
-                        onChange={(e) => updateItem(it.id, { amount: digits(e.target.value) })}
-                      />
+                    <div className="flex justify-between">
+                      <dt className="text-slate-500">영수증 합계</dt>
+                      <dd className="tabular-nums">{Number.isNaN(amountN) ? '-' : formatMoney(amountN, currency)}</dd>
                     </div>
-                  </div>
-                  {(it.nameKo || it.quantity > 1) && (
-                    <p className="px-1 text-xs text-slate-500">
-                      {it.nameKo}
-                      {it.quantity > 1 && ` × ${it.quantity}`}
-                    </p>
-                  )}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {trip.members.map((m) => (
-                      <Chip
-                        key={m.id}
-                        active={it.memberIds.includes(m.id)}
-                        onClick={() => updateItem(it.id, { memberIds: toggle(it.memberIds, m.id) })}
-                      >
-                        {m.name}
-                      </Chip>
-                    ))}
-                    <button
-                      type="button"
-                      className="ml-auto px-2 text-sm text-slate-400"
-                      onClick={() => setItems(items.filter((x) => x.id !== it.id))}
-                    >
-                      삭제
-                    </button>
-                  </div>
-                </div>
-              ))}
-              <Button
-                variant="ghost"
-                className="w-full"
-                onClick={() =>
-                  setItems([...items, { id: newId(), name: '', quantity: 1, amount: '', memberIds: [...participants] }])
-                }
-              >
-                + 품목 추가
-              </Button>
-              <dl className="space-y-1 rounded-xl bg-slate-50 p-3 text-sm">
-                <div className="flex justify-between">
-                  <dt className="text-slate-500">품목 합</dt>
-                  <dd>{formatMoney(itemSum, currency)}</dd>
-                </div>
-                <div className="flex justify-between">
-                  <dt className="text-slate-500">영수증 합계</dt>
-                  <dd>{Number.isNaN(amountN) ? '-' : formatMoney(amountN, currency)}</dd>
-                </div>
-                {diff !== 0 && (
-                  <div className="flex justify-between font-medium">
-                    <dt className="text-slate-600">차액 (세금·할인 등)</dt>
-                    <dd className={diff > 0 ? 'text-slate-800' : 'text-teal-700'}>
-                      {diff > 0 ? '+' : ''}
-                      {formatMoney(diff, currency)}
-                    </dd>
-                  </div>
-                )}
-                {diff !== 0 && <p className="pt-1 text-xs text-slate-500">차액은 각자 품목 금액 비율로 나눠요.</p>}
-              </dl>
+                    {diff !== 0 && (
+                      <div className="flex justify-between font-medium">
+                        <dt className="text-slate-600">차액 (세금·할인 등)</dt>
+                        <dd className={`tabular-nums ${diff > 0 ? 'text-slate-800' : 'text-teal-700'}`}>
+                          {diff > 0 ? '+' : ''}
+                          {formatMoney(diff, currency)}
+                        </dd>
+                      </div>
+                    )}
+                    {diff !== 0 && <p className="pt-1 text-xs text-slate-500">차액은 각자 품목 금액 비율로 나눠요.</p>}
+                  </dl>
+                </>
+              )}
             </div>
           )}
         </Card>
 
         {/* 미리보기 */}
         <Card>
-          <p className="mb-2 text-sm font-medium text-slate-600">사람별 몫</p>
+          <SectionTitle>사람별 몫</SectionTitle>
           {error ? (
             <p className="text-sm text-amber-700">{error}</p>
           ) : photoOnly ? (
             <p className="text-sm text-slate-500">금액은 영수증 분석이 끝나면 정해져요. 그 전에는 정산에 들어가지 않아요.</p>
           ) : (
-            <ul className="space-y-1 text-sm">
+            <ul className="space-y-2">
               {trip.members
                 .filter((m) => shares[m.id])
                 .map((m) => (
-                  <li key={m.id} className="flex justify-between">
-                    <span className={m.id === me ? 'font-semibold' : ''}>{nameOf(m.id)}</span>
-                    <span>{formatMoney(shares[m.id], currency)}</span>
+                  <li key={m.id} className="flex items-baseline justify-between">
+                    <span className={m.id === me ? 'font-semibold text-teal-800' : 'text-slate-700'}>
+                      {nameOf(m.id)}
+                      {m.id === me && ' (나)'}
+                    </span>
+                    <Amount className="text-base">{formatMoney(shares[m.id], currency)}</Amount>
                   </li>
                 ))}
             </ul>
@@ -451,11 +530,11 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
 
         {initial && (
           <Button variant="danger" className="w-full" onClick={remove}>
-            삭제
+            지출 삭제
           </Button>
         )}
       </main>
-      <div className="fixed inset-x-0 bottom-0 z-10 mx-auto max-w-md border-t border-slate-200 bg-white p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+      <div className="fixed inset-x-0 bottom-0 z-10 mx-auto max-w-md border-t border-slate-200 bg-white/95 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur">
         <Button className="w-full" disabled={!draft || saving || upload === 'uploading'} onClick={save}>
           {saving ? '저장 중…' : photoOnly ? '사진만 저장 (금액은 자동 분석)' : '저장'}
         </Button>
@@ -466,7 +545,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
 
 /** 저장된 지출의 자동 분석 상태 */
 function ScanBanner({ e }: { e: Expense }) {
-  const box = (tone: string, text: string) => <p className={`rounded-xl p-3 text-sm ${tone}`}>{text}</p>
+  const box = (tone: string, text: string) => <p className={`rounded-2xl p-3.5 text-sm ${tone}`}>{text}</p>
   switch (e.scanStatus) {
     case 'pending':
     case 'scanning':
@@ -484,7 +563,9 @@ function ScanBanner({ e }: { e: Expense }) {
           : `${e.scanError ? SCAN_FAIL_MESSAGE[e.scanError] : '영수증을 읽지 못했어요.'} 금액을 넣고 저장하면 정산에 들어가요.`,
       )
     case 'done':
-      return e.scanResult ? box('bg-teal-50 text-teal-800', '영수증에서 자동으로 채웠어요. 금액·가게명을 확인해 주세요.') : null
+      return e.scanResult
+        ? box('bg-teal-50 text-teal-800', '영수증에서 자동으로 채웠어요. 금액·가게명과 품목을 확인해 주세요.')
+        : null
     default:
       return null
   }
