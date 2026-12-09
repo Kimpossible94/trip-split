@@ -6,6 +6,7 @@ import { newId } from '../lib/id'
 import { resizeToJpeg } from '../lib/image'
 import { formatMoney, formatRate, parseRate, toKrw } from '../lib/money'
 import { SCAN_FAIL_MESSAGE, scanToDraft } from '../lib/receipt'
+import { isCounted } from '../lib/types'
 import { expenseShares } from '../lib/split'
 import type { Currency, Expense, ExpenseItem, Shares } from '../lib/types'
 import { useTrip } from './tripCtx'
@@ -33,7 +34,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   const [payerId, setPayerId] = useState(initial?.payerId ?? me ?? allIds[0] ?? '')
   const [store, setStore] = useState(initial?.store ?? '')
   const [date, setDate] = useState(initial?.date ?? today())
-  const [amount, setAmount] = useState(initial ? String(initial.amount) : '')
+  const [amount, setAmount] = useState(initial?.amount != null ? String(initial.amount) : '')
   const [currency, setCurrency] = useState<Currency>(initial?.currency ?? 'JPY')
   const [rate, setRate] = useState(initial?.krwPerJpyE4 ? formatRate(initial.krwPerJpyE4) : '')
   const [rateNote, setRateNote] = useState(initial?.krwPerJpyE4 ? '이 지출에 저장된 환율' : '')
@@ -45,87 +46,53 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   )
   const [receiptPath, setReceiptPath] = useState(initial?.receiptPath)
   const [receiptUrl, setReceiptUrl] = useState(initial?.receiptUrl)
-  const [scanState, setScanState] = useState<'idle' | 'scanning' | 'done' | 'failed'>('idle')
-  const [scanMsg, setScanMsg] = useState('')
-  /** 인식만 실패했을 때 같은 사진으로 다시 인식할 경로 (사진을 못 올렸으면 null) */
-  const [retryPath, setRetryPath] = useState<string | null>(null)
+  const [upload, setUpload] = useState<'idle' | 'uploading' | 'done' | 'failed'>('idle')
+  const [uploadMsg, setUploadMsg] = useState('')
   /** 연타 방지: state 반영 전 두 번째 탭도 막는다 */
-  const scanBusy = useRef(false)
+  const busy = useRef(false)
+  const [rescanning, setRescanning] = useState(false)
   const [saving, setSaving] = useState(false)
   const cameraRef = useRef<HTMLInputElement>(null)
   const galleryRef = useRef<HTMLInputElement>(null)
 
+  /** 사진은 줄여서 올리기만 한다. 금액·가게명·품목은 저장한 뒤 서버가 자동으로 읽는다 */
   async function onFile(file: File | undefined) {
-    if (!file || scanBusy.current) return
-    scanBusy.current = true
+    if (!file || busy.current) return
+    busy.current = true
+    setUpload('uploading')
+    setUploadMsg('')
     try {
-      await uploadAndScan(file)
-    } finally {
-      scanBusy.current = false
-    }
-  }
-
-  async function retryScan() {
-    if (!retryPath || scanBusy.current) return
-    scanBusy.current = true
-    try {
-      await scan(retryPath)
-    } finally {
-      scanBusy.current = false
-    }
-  }
-
-  async function uploadAndScan(file: File) {
-    setScanState('scanning')
-    setScanMsg('')
-    setRetryPath(null)
-    let jpeg: Blob
-    try {
-      jpeg = await resizeToJpeg(file)
-    } catch {
-      setScanState('failed')
-      setScanMsg('사진을 열지 못했어요. 다른 사진을 고르거나 직접 입력해 주세요.')
-      return
-    }
-    let upload: { path: string; url: string }
-    try {
-      upload = await api.uploadReceipt(trip.id, jpeg)
+      const jpeg = await resizeToJpeg(file).catch(() => {
+        throw new Error('사진을 열지 못했어요. 다른 사진을 골라 주세요.')
+      })
+      const r = await api.uploadReceipt(trip.id, jpeg)
+      setReceiptPath(r.path)
+      setReceiptUrl(r.url)
+      setUpload('done')
+      setUploadMsg('사진을 올렸어요. 저장하면 금액·가게명·품목을 자동으로 읽어요. 금액을 알면 직접 넣어도 돼요.')
     } catch (e) {
-      setScanState('failed')
-      setScanMsg(`사진을 올리지 못했어요: ${(e as Error).message}`)
-      return
+      setUpload('failed')
+      setUploadMsg(`사진을 올리지 못했어요: ${(e as Error).message}`)
+    } finally {
+      busy.current = false
     }
-    setReceiptPath(upload.path)
-    setReceiptUrl(upload.url)
-    await scan(upload.path)
   }
 
-  async function scan(path: string) {
-    setScanState('scanning')
-    setScanMsg('')
-    setRetryPath(null)
-    const result = await api
-      .scanReceipt(trip.id, path)
-      .catch(() => ({ ok: false as const, reason: 'network' as const }))
-    if (!result.ok) {
-      setScanState('failed')
-      setScanMsg(SCAN_FAIL_MESSAGE[result.reason])
-      // 키가 없으면(unavailable) 다시 해도 소용없다
-      if (result.reason !== 'unavailable') setRetryPath(path)
-      return
+  /** 확인 필요 → 같은 사진으로 다시 분석 (결과는 목록에서) */
+  async function rescan() {
+    if (!initial || busy.current) return
+    busy.current = true
+    setRescanning(true)
+    try {
+      await api.rescanExpense(trip.id, initial.id)
+      reload()
+      nav(`/t/${trip.id}`)
+    } catch (e) {
+      alert((e as Error).message)
+    } finally {
+      busy.current = false
+      setRescanning(false)
     }
-    const d = scanToDraft(result.scan, participants.length ? participants : allIds, newId)
-    if (d.store) setStore(d.store)
-    if (d.date) setDate(d.date)
-    if (d.currency) setCurrency(d.currency)
-    if (d.amount !== undefined) setAmount(String(d.amount))
-    if (d.items.length) setItems(d.items.map((i) => ({ ...i, amount: String(i.amount) })))
-    setScanState('done')
-    setScanMsg(
-      d.items.length
-        ? `품목 ${d.items.length}개를 읽었어요. 금액을 확인하고, 필요하면 "품목별"로 바꿔 먹은 사람을 골라 주세요.`
-        : '읽은 내용을 확인해 주세요.',
-    )
   }
 
   // 엔화인데 환율이 비어 있으면 서버에 물어 미리 채운다 (환율 API → 이 방의 마지막 환율). 직접 고칠 수 있다
@@ -148,18 +115,29 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   const toggle = (list: string[], id: string) =>
     list.includes(id) ? list.filter((x) => x !== id) : allIds.filter((x) => x === id || list.includes(x))
 
+  function changeMode(m: 'equal' | 'items') {
+    if (m === 'items' && items.length === 0 && initial?.scanResult) {
+      const d = scanToDraft(initial.scanResult, participants.length ? participants : allIds, newId)
+      setItems(d.items.map((i) => ({ ...i, amount: String(i.amount) })))
+    }
+    setMode(m)
+  }
+
   const updateItem = (id: string, patch: Partial<ItemDraft>) =>
     setItems(items.map((it) => (it.id === id ? { ...it, ...patch } : it)))
 
   // ---- 검증 + 미리보기 (순수 함수 그대로 사용)
   const amountN = toInt(amount)
+  /** 사진만 저장: 사진이 있고, 금액을 비웠고, 이 지출에 정해진 금액이 아직 없을 때 */
+  const photoOnly = Number.isNaN(amountN) && !!receiptPath && (initial?.amount ?? null) === null
   const rateE4 = currency === 'JPY' ? parseRate(rate) : null
   const itemNs = items.map((i) => toInt(i.amount))
   const itemSum = itemNs.reduce((a, b) => a + (Number.isNaN(b) ? 0 : b), 0)
   let error: string | null = null
   if (!payerId) error = '먼저 멤버를 초대해 주세요'
-  else if (Number.isNaN(amountN)) error = '금액을 입력해 주세요'
-  else if (currency === 'JPY' && !rateE4) error = '환율을 입력해 주세요 (예: 9.12)'
+  else if (Number.isNaN(amountN) && !photoOnly) error = '금액을 입력하거나 영수증 사진을 올려 주세요'
+  else if (currency === 'JPY' && !rateE4 && !photoOnly) error = '환율을 입력해 주세요 (예: 9.12)'
+  else if (photoOnly && mode === 'items') error = '품목별로 나누려면 금액이 필요해요'
   else if (participants.length === 0) error = '참여자를 1명 이상 골라 주세요'
   else if (mode === 'items') {
     if (items.length === 0) error = '품목을 추가해 주세요'
@@ -175,7 +153,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
       payerId,
       store: store.trim(),
       date,
-      amount: amountN,
+      amount: photoOnly ? null : amountN,
       currency,
       ...(rateE4 ? { krwPerJpyE4: rateE4 } : {}),
       participantIds: participants,
@@ -184,13 +162,16 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
           ? { kind: 'items', items: items.map((i, k) => ({ ...i, name: i.name.trim(), amount: itemNs[k] })) }
           : { kind: 'equal' },
       receiptPath,
+      scanStatus: initial?.scanStatus ?? 'none',
       createdAt: initial?.createdAt ?? new Date().toISOString(),
     }
-    try {
-      shares = expenseShares(draft, allIds)
-    } catch (e) {
-      error = (e as Error).message
-      draft = null
+    if (isCounted(draft)) {
+      try {
+        shares = expenseShares(draft, allIds)
+      } catch (e) {
+        error = (e as Error).message
+        draft = null
+      }
     }
   }
 
@@ -235,10 +216,10 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         {/* 영수증 */}
         <Card className="space-y-3">
           <div className="flex gap-2">
-            <Button variant="outline" className="flex-1" disabled={scanState === 'scanning'} onClick={() => cameraRef.current?.click()}>
+            <Button variant="outline" className="flex-1" disabled={upload === 'uploading'} onClick={() => cameraRef.current?.click()}>
               📷 영수증 촬영
             </Button>
-            <Button variant="outline" className="flex-1" disabled={scanState === 'scanning'} onClick={() => galleryRef.current?.click()}>
+            <Button variant="outline" className="flex-1" disabled={upload === 'uploading'} onClick={() => galleryRef.current?.click()}>
               🖼 갤러리
             </Button>
           </div>
@@ -256,19 +237,20 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
               <img src={receiptUrl} alt="영수증" className="max-h-48 w-full rounded-xl bg-slate-100 object-contain" />
             </a>
           )}
-          {scanState === 'scanning' && <p className="text-sm text-slate-600">영수증을 읽는 중…</p>}
-          {scanMsg && (
+          {upload === 'uploading' && <p className="text-sm text-slate-600">사진을 올리는 중…</p>}
+          {uploadMsg && (
             <p
               className={`rounded-xl p-3 text-sm ${
-                scanState === 'failed' ? 'bg-amber-50 text-amber-800' : 'bg-teal-50 text-teal-800'
+                upload === 'failed' ? 'bg-amber-50 text-amber-800' : 'bg-teal-50 text-teal-800'
               }`}
             >
-              {scanMsg}
+              {uploadMsg}
             </p>
           )}
-          {scanState === 'failed' && retryPath && (
-            <Button variant="outline" className="w-full" onClick={retryScan}>
-              다시 인식
+          {!uploadMsg && initial && <ScanBanner e={initial} />}
+          {!uploadMsg && initial?.scanStatus === 'needs_review' && (
+            <Button variant="outline" className="w-full" disabled={rescanning} onClick={rescan}>
+              {rescanning ? '다시 인식 요청 중…' : '다시 인식'}
             </Button>
           )}
           <p className="text-xs text-slate-400">
@@ -358,7 +340,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         <Card className="space-y-4">
           <Segmented
             value={mode}
-            onChange={setMode}
+            onChange={changeMode}
             options={[
               { value: 'equal', label: 'N빵' },
               { value: 'items', label: '품목별' },
@@ -451,6 +433,8 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
           <p className="mb-2 text-sm font-medium text-slate-600">사람별 몫</p>
           {error ? (
             <p className="text-sm text-amber-700">{error}</p>
+          ) : photoOnly ? (
+            <p className="text-sm text-slate-500">금액은 영수증 분석이 끝나면 정해져요. 그 전에는 정산에 들어가지 않아요.</p>
           ) : (
             <ul className="space-y-1 text-sm">
               {trip.members
@@ -472,10 +456,36 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         )}
       </main>
       <div className="fixed inset-x-0 bottom-0 z-10 mx-auto max-w-md border-t border-slate-200 bg-white p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <Button className="w-full" disabled={!draft || saving || scanState === 'scanning'} onClick={save}>
-          {saving ? '저장 중…' : '저장'}
+        <Button className="w-full" disabled={!draft || saving || upload === 'uploading'} onClick={save}>
+          {saving ? '저장 중…' : photoOnly ? '사진만 저장 (금액은 자동 분석)' : '저장'}
         </Button>
       </div>
     </>
   )
+}
+
+/** 저장된 지출의 자동 분석 상태 */
+function ScanBanner({ e }: { e: Expense }) {
+  const box = (tone: string, text: string) => <p className={`rounded-xl p-3 text-sm ${tone}`}>{text}</p>
+  switch (e.scanStatus) {
+    case 'pending':
+    case 'scanning':
+      return box(
+        'bg-slate-100 text-slate-700',
+        e.amount === null
+          ? '영수증을 분석하는 중이에요. 끝나면 금액·가게명이 채워져요. 금액을 알면 직접 넣어도 돼요.'
+          : '영수증을 분석하는 중이에요. 넣은 금액은 그대로 두고 가게명·품목만 채워요.',
+      )
+    case 'needs_review':
+      return box(
+        'bg-amber-50 text-amber-800',
+        e.scanError === 'need_rate'
+          ? '환율을 몰라 금액을 확정하지 못했어요. 환율을 확인하고 저장해 주세요.'
+          : `${e.scanError ? SCAN_FAIL_MESSAGE[e.scanError] : '영수증을 읽지 못했어요.'} 금액을 넣고 저장하면 정산에 들어가요.`,
+      )
+    case 'done':
+      return e.scanResult ? box('bg-teal-50 text-teal-800', '영수증에서 자동으로 채웠어요. 금액·가게명을 확인해 주세요.') : null
+    default:
+      return null
+  }
 }

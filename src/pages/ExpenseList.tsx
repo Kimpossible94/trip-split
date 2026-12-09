@@ -3,6 +3,7 @@ import { Card } from '../components/ui'
 import { formatMoney } from '../lib/money'
 import { expenseSharesKrw } from '../lib/settle'
 import { expenseShares } from '../lib/split'
+import { isCounted, type Expense } from '../lib/types'
 import { useTrip } from './tripCtx'
 
 const DOW = ['일', '월', '화', '수', '목', '금', '토']
@@ -22,7 +23,7 @@ export default function ExpenseList() {
 
   let myTotalKrw = 0
   let totalKrw = 0
-  for (const e of expenses) {
+  for (const e of expenses.filter(isCounted)) {
     const s = expenseSharesKrw(e, order)
     for (const v of Object.values(s)) totalKrw += v
     if (me) myTotalKrw += s[me] ?? 0
@@ -52,7 +53,7 @@ export default function ExpenseList() {
             <h2 className="mb-2 px-1 text-sm font-semibold text-slate-500">{dateLabel(date)}</h2>
             <ul className="divide-y divide-slate-100 overflow-hidden rounded-2xl bg-white shadow-sm">
               {list.map((e) => {
-                const mine = me ? (expenseShares(e, order)[me] ?? 0) : null
+                const mine = me && isCounted(e) ? (expenseShares(e, order)[me] ?? 0) : null
                 return (
                   <li key={e.id}>
                     <Link to={`e/${e.id}`} className="flex items-center gap-3 px-4 py-3 active:bg-slate-50">
@@ -60,6 +61,7 @@ export default function ExpenseList() {
                         <p className="truncate font-medium">
                           {e.store || '(가게명 없음)'}
                           {e.receiptUrl && <span className="ml-1 text-xs text-slate-400">🧾</span>}
+                          <StatusBadge e={e} />
                         </p>
                         <p className="text-xs text-slate-500">
                           {nameOf(e.payerId)} 결제 ·{' '}
@@ -67,7 +69,13 @@ export default function ExpenseList() {
                         </p>
                       </div>
                       <div className="text-right">
-                        <p className="font-semibold">{formatMoney(e.amount, e.currency)}</p>
+                        <p className={`font-semibold ${e.amount === null ? 'text-sm text-slate-400' : ''}`}>
+                          {e.amount === null
+                            ? e.scanStatus === 'needs_review'
+                              ? '금액 입력 필요'
+                              : '금액 분석 중'
+                            : formatMoney(e.amount, e.currency)}
+                        </p>
                         {mine !== null && (
                           <p className={`text-xs ${mine ? 'text-teal-700' : 'text-slate-400'}`}>
                             내 몫 {formatMoney(mine, e.currency)}
@@ -90,4 +98,12 @@ export default function ExpenseList() {
       </Link>
     </>
   )
+}
+
+function StatusBadge({ e }: { e: Expense }) {
+  if (e.scanStatus === 'pending' || e.scanStatus === 'scanning')
+    return <span className="ml-1.5 rounded-full bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-600">분석 중</span>
+  if (e.scanStatus === 'needs_review')
+    return <span className="ml-1.5 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-normal text-amber-800">확인 필요</span>
+  return null
 }

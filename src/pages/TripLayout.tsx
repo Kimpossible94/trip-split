@@ -1,4 +1,6 @@
+import { useEffect, useRef } from 'react'
 import { Link, NavLink, Navigate, Outlet, useLocation, useParams } from 'react-router-dom'
+import { api } from '../api'
 import { Button, Loading, Page, TopBar } from '../components/ui'
 import { useTripData } from '../hooks'
 import type { TripCtx } from './tripCtx'
@@ -7,6 +9,25 @@ export default function TripLayout() {
   const { tripId = '' } = useParams()
   const { data, error, reload } = useTripData(tripId)
   const { pathname } = useLocation()
+  const onForm = /\/(new|e\/)/.test(pathname)
+  const waiting = !!data?.expenses.some((e) => e.scanStatus === 'pending' || e.scanStatus === 'scanning')
+
+  // 앱을 열 때 밀린 영수증 분석을 한 번 깨운다 (cron을 기다리지 않게)
+  const kicked = useRef(false)
+  useEffect(() => {
+    if (!waiting || kicked.current) return
+    kicked.current = true
+    api.kickScans(tripId).catch(() => {})
+  }, [waiting, tripId])
+
+  // 분석 중인 지출이 있으면 목록·정산 화면에서 15초마다 새로 불러온다 (입력 중인 폼에서는 하지 않는다)
+  useEffect(() => {
+    if (!waiting || onForm) return
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') reload()
+    }, 15_000)
+    return () => clearInterval(timer)
+  }, [waiting, onForm, reload])
 
   // 세션이 없거나 끊겼으면(재발급 등) 첫 화면(로그인)으로
   if (error?.status === 401) return <Navigate to="/" replace />
@@ -35,7 +56,7 @@ export default function TripLayout() {
   // 초대 링크로 들어온 멤버 → 그 멤버, 관리자 로그인 → 이 방의 관리자 본인 멤버 (없으면 보기만)
   const me =
     session.member?.tripId === trip.id ? session.member.memberId : session.admin ? trip.adminMemberId : null
-  const showTabs = !/\/(new|e\/)/.test(pathname)
+  const showTabs = !onForm
   const ctx: TripCtx = { trip, expenses, session, me, reload }
   const myName = trip.members.find((m) => m.id === me)?.name
   // 관리 탭은 관리자에게만 렌더링한다 (친구 화면에는 관리 메뉴가 아예 없다)

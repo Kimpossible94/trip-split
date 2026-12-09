@@ -2,7 +2,6 @@
  * 화면이 쓰는 데이터 계층. 모든 읽기·쓰기는 /api를 거친다 (브라우저 → Supabase 직접 접근 없음).
  * 인증은 httpOnly 쿠키라 JS에서 토큰을 다루지 않는다.
  */
-import type { ScanResult } from '../lib/receipt'
 import type { Expense, Member, Trip } from '../lib/types'
 
 export class ApiError extends Error {
@@ -90,8 +89,20 @@ export const api = {
   listExpenses: (tripId: string) => request<Expense[]>('GET', `${t(tripId)}/expenses`),
 
   saveExpense(tripId: string, expense: Expense): Promise<Expense> {
-    const body: Partial<Expense> = { ...expense }
-    delete body.receiptUrl
+    // 화면이 정하는 값만 보낸다 (서명 URL, 분석 상태·결과는 서버가 관리)
+    const e = expense
+    const body = {
+      id: e.id,
+      payerId: e.payerId,
+      store: e.store,
+      date: e.date,
+      amount: e.amount,
+      currency: e.currency,
+      krwPerJpyE4: e.krwPerJpyE4,
+      participantIds: e.participantIds,
+      split: e.split,
+      receiptPath: e.receiptPath,
+    }
     return request<Expense>('PUT', `${t(tripId)}/expenses/${id(expense.id)}`, body)
   },
 
@@ -101,8 +112,12 @@ export const api = {
   uploadReceipt: (tripId: string, jpeg: Blob) =>
     request<{ path: string; url: string }>('POST', `${t(tripId)}/receipts`, jpeg, 'image/jpeg'),
 
-  /** 올린 사진을 서버가 Gemini로 읽는다. 인식 실패도 정상 응답(ok: false)으로 온다 */
-  scanReceipt: (tripId: string, path: string) => request<ScanResult>('POST', `${t(tripId)}/receipts/scan`, { path }),
+  /** 앱을 열 때 이 방의 밀린 영수증 분석을 깨운다 (기다리지 않는다) */
+  kickScans: (tripId: string) => request<{ claimed: number }>('POST', `${t(tripId)}/scans/kick`),
+
+  /** 확인 필요인 지출을 같은 사진으로 다시 분석 */
+  rescanExpense: (tripId: string, expenseId: string) =>
+    request<void>('POST', `${t(tripId)}/expenses/${id(expenseId)}/rescan`),
 }
 
 export const inviteUrl = (token: string) => `${location.origin}/join#${token}`

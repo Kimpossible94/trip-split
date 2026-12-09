@@ -31,7 +31,11 @@ npx vercel dev  # 화면 + /api (Vercel 로그인·link, 환경변수 필요)
 환경변수 이름은 `env.example` 참고. `SESSION_SECRET`은 32자 이상 랜덤 값:
 `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`
 
-영수증 인식은 서버(`server/scan.ts`)가 Gemini 무료 티어로 한다. 기본은 `gemini-3.5-flash-lite`, 혼잡(503)·타임아웃이면 `gemini-3.8-flash`로 한 번만 다시 시도한다. 한도 초과(429)·인식 실패·검증 실패면 이유를 보여주고 직접 입력으로 넘어간다. `GEMINI_API_KEY`가 없으면 인식만 꺼진다.
+영수증 인식은 서버(`server/scan.ts`)가 Gemini 무료 티어로 한다. 기본은 `gemini-3.5-flash-lite`, 혼잡(503)·타임아웃이면 `gemini-3.6-flash`로 한 번만 다시 시도한다. `GEMINI_API_KEY`가 없으면 인식만 꺼진다.
+
+분석은 비동기다 (`server/scanJobs.ts`). 사진만 올려 저장하면 응답 뒤 바로 한 번 분석하고, 실패하면 지수 백오프로 대기한다. 재시도는 Supabase pg_cron이 2분마다 `/api/internal/scan-due`를 불러 처리한다.
+- DB: `supabase/migrations/004_async_scan.sql` 실행
+- 배포 후: Vercel 환경변수 `CRON_SECRET`(32자 이상 랜덤)을 넣고 재배포 → `supabase/migrations/005_scan_cron.sql`의 `<APP_URL>`, `<CRON_SECRET>`을 바꿔 SQL Editor에서 실행 (파일에 실제 값을 커밋하지 않는다)
 
 ## 나중에
 

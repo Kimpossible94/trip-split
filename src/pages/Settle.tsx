@@ -1,6 +1,7 @@
 import { Card } from '../components/ui'
 import { formatMoney, formatRate, krwToJpyApprox } from '../lib/money'
 import { computeBalances, minTransfers, referenceRate } from '../lib/settle'
+import { isCounted } from '../lib/types'
 import { useTrip } from './tripCtx'
 
 export default function Settle() {
@@ -12,10 +13,20 @@ export default function Settle() {
 
   const balances = computeBalances(trip, expenses)
   const transfers = minTransfers(balances)
+  // 금액이 아직 없는 지출(분석 중·확인 필요)은 정산에서 빠진다
+  const pending = expenses.filter((e) => !isCounted(e))
+  const reviewing = pending.filter((e) => e.scanStatus === 'needs_review').length
 
   return (
     <>
       <main className="space-y-4 p-4">
+        {pending.length > 0 && (
+          <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-800">
+            {pending.length - reviewing > 0 && `분석 중 ${pending.length - reviewing}건`}
+            {pending.length - reviewing > 0 && reviewing > 0 && ', '}
+            {reviewing > 0 && `확인 필요 ${reviewing}건`}은 아직 정산에 반영되지 않았어요.
+          </p>
+        )}
         <Card>
           <p className="mb-3 text-sm font-medium text-slate-600">송금할 돈</p>
           {transfers.length === 0 ? (
