@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ReceiptScan } from '../src/lib/receipt'
 import type { StoredExpense } from './ports'
-import { MAX_ATTEMPTS, backoffMs, decideScan } from './scanJobs'
+import { MAX_ATTEMPTS, backoffMs, decideScan, scanTarget } from './scanJobs'
 
 const now = new Date('2026-12-19T00:00:00Z')
 const base: StoredExpense = {
@@ -52,4 +52,18 @@ describe('decideScan', () => {
     expect(decideScan(base, MAX_ATTEMPTS - 1, { ok: false, reason: 'network' }, null, now).status).toBe('pending')
     expect(decideScan(base, MAX_ATTEMPTS, { ok: false, reason: 'network' }, null, now).status).toBe('needs_review')
   })
+  it('환율: 날짜 환율로 바꾸되, 사람이 고친 환율은 그대로', () => {
+    const jpy = { ok: true as const, scan: { ...scan, currency: 'JPY' as const, date: '2026-12-16' } }
+    const auto = decideScan({ ...base, krwPerJpyE4: 82016 }, 1, jpy, 79000, now)
+    expect(auto).toMatchObject({ status: 'done', date: '2026-12-16', krwPerJpyE4: 79000 })
+    const manual = decideScan({ ...base, krwPerJpyE4: 91234, rateManual: true }, 1, jpy, 79000, now)
+    expect(manual.status).toBe('done')
+    expect(manual.krwPerJpyE4).toBeUndefined()
+  })
+  it('scanTarget: 사람이 넣은 금액이면 날짜·통화도 사람 것', () => {
+    const r = { ok: true as const, scan: { ...scan, date: '2026-12-16' } }
+    expect(scanTarget(base, r)).toEqual({ currency: 'KRW', date: '2026-12-16' })
+    expect(scanTarget({ ...base, amountManual: true, amount: 100 }, r)).toEqual({ currency: 'JPY', date: '2026-12-18' })
+  })
 })
+

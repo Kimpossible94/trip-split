@@ -17,7 +17,9 @@ import {
   type SessionKind,
 } from './auth.js'
 import type { Deps, ScanWrite, SessionRecord, StoredExpense } from './ports.js'
-import { currentRate } from './rate.js'
+import { rateForDate } from './rate.js'
+import { paymentIdsHash } from './payments.js'
+import { settlementState } from '../src/lib/settle.js'
 import { detectInApp } from '../src/lib/inapp.js'
 import { cleanupOrphanReceipts, isCleanupMinute } from './cleanup.js'
 import { CRON_BATCH, KICK_BATCH, claimAndRunInBackground } from './scanJobs.js'
@@ -28,6 +30,7 @@ import {
   loginSchema,
   memberNameSchema,
   newTripSchema,
+  paymentSchema,
   redeemSchema,
 } from './validate.js'
 
@@ -166,11 +169,14 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
     return res.fail(405, 'method not allowed')
   }
 
-  // ---- GET /api/trips/:tripId/rate : 등록 화면에 미리 채울 환율 (환율 API → 마지막 환율 → null)
+  // ---- GET /api/trips/:tripId/rate?date=YYYY-MM-DD : 등록 화면에 미리 채울 그 날짜의 환율 (캐시 → 환율 API → 마지막 환율 → null)
   if (seg[2] === 'rate' && seg.length === 3) {
     if (m !== 'GET') return res.fail(405, 'method not allowed')
-    return res.json(await currentRate(deps, tripId))
+    return res.json(await rateForDate(deps, tripId, new URL(req.url).searchParams.get('date')))
   }
+
+  // ---- 송금 완료 기록
+  if (seg[2] === 'payments') return payments(req, deps, res, trip, seg.slice(3), auth.admin ? null : auth.member!.memberId)
 
   // ---- POST /api/trips/:tripId/scans/kick : 앱을 열 때 이 방의 밀린 분석 1~2건을 깨운다
   if (seg[2] === 'scans' && seg[3] === 'kick' && seg.length === 4) {
@@ -340,11 +346,16 @@ async function putExpense(req: Request, deps: Deps, res: Res, trip: Trip, expens
   // 금액은 비워 둘 수 있는 건 아직 금액이 없을 때뿐이다 (정해진 금액을 지우지 못하게)
   if (input.amount === null && before && before.amount !== null) return res.fail(400, '금액을 입력해 주세요')
 
-  // 엔화 지출의 환율: 화면에서 보낸 값(수정했을 수 있음) → 환율 API → 이 방의 마지막 환율 → 직접 입력 요구.
-  // 금액이 아직 없으면(사진만) 환율이 없어도 저장하고, 분석이 끝날 때 다시 구한다
+  // 엔화 지출의 환율: 사람이 고친 환율이면 그대로. 아니면 지출 날짜의 환율(캐시 → 환율 API) → 화면에서 보낸 값 →
+  // 이 방의 마지막 환율 → 직접 입력 요구. 금액이 아직 없으면(사진만) 환율이 없어도 저장하고, 분석이 끝날 때 그 날짜로 다시 구한다
   let krwPerJpyE4: number | undefined
+  const rateManual = input.currency === 'JPY' && !!input.rateManual && !!input.krwPerJpyE4
   if (input.currency === 'JPY') {
-    krwPerJpyE4 = input.krwPerJpyE4 ?? (await currentRate(deps, trip.id)).krwPerJpyE4 ?? undefined
+    if (rateManual) krwPerJpyE4 = input.krwPerJpyE4
+    else {
+      const auto = await rateForDate(deps, trip.id, input.date)
+      krwPerJpyE4 = (auto.source === 'api' || auto.source === 'cache' ? auto.krwPerJpyE4 : null) ?? input.krwPerJpyE4 ?? auto.krwPerJpyE4 ?? undefined
+    }
     if (!krwPerJpyE4 && input.amount !== null)
       return res.fail(400, '환율을 가져오지 못했어요. 환율을 직접 입력해 주세요', { needRate: true })
   }
@@ -376,6 +387,7 @@ async function putExpense(req: Request, deps: Deps, res: Res, trip: Trip, expens
     amount: input.amount,
     currency: input.currency,
     krwPerJpyE4,
+    ...(rateManual ? { rateManual: true } : {}),
     participantIds: input.participantIds,
     split: input.split,
     receiptPath: input.receiptPath,
@@ -422,4 +434,61 @@ async function withSignedUrls(deps: Deps, tripId: string, list: StoredExpense[])
     const out = e as Expense
     return out.receiptPath && urls[out.receiptPath] ? { ...out, receiptUrl: urls[out.receiptPath] } : out
   })
+}
+
+/**
+ * 송금 완료 기록. me: 멤버 세션의 멤버 ID (관리자면 null: 모두 처리 가능)
+ *  GET                         기록 목록
+ *  POST                        '보냈어요' {fromId,toId,amountKrw} — 보내는 사람만. 지금 남은 송금과 같을 때만 기록
+ *  POST   :id/receive          '받았어요' — 받는 사람만
+ *  POST   :id/unreceive        받음 취소 — 받는 사람만
+ *  DELETE :id                  보냄 취소 — 받기 전, 보낸 사람만
+ */
+async function payments(req: Request, deps: Deps, res: Res, trip: Trip, rest: string[], me: string | null): Promise<Response> {
+  const m = req.method
+  const may = (memberId: string) => me === null || me === memberId
+  const forbidden = () => res.fail(403, '본인 송금만 처리할 수 있어요')
+  const stale = () => res.fail(409, '정산 금액이 바뀌었어요. 새로고침해서 다시 확인해 주세요', { stale: true })
+
+  if (rest.length === 0) {
+    if (m === 'GET') return res.json(await deps.repo.listPayments(trip.id))
+    if (m !== 'POST') return res.fail(405, 'method not allowed')
+    const p = paymentSchema.safeParse(await readJson(req))
+    if (!p.success) return res.fail(400, '송금 정보가 올바르지 않아요')
+    const fromId = p.data.fromId.toLowerCase()
+    const toId = p.data.toId.toLowerCase()
+    if (!may(fromId)) return forbidden()
+    const [expenses, recorded] = await Promise.all([deps.repo.listExpenses(trip.id), deps.repo.listPayments(trip.id)])
+    const { transfers } = settlementState(trip, expenses, recorded)
+    const t = transfers.find((x) => x.from === fromId && x.to === toId)
+    if (!t || t.amountKrw !== p.data.amountKrw) return stale()
+    const id = deps.newId()
+    const ok = await deps.repo.insertPayment(
+      trip.id,
+      { id, fromId, toId, amountKrw: t.amountKrw },
+      paymentIdsHash(recorded.map((x) => x.id)),
+    )
+    if (!ok) return stale()
+    return res.json((await deps.repo.listPayments(trip.id)).find((x) => x.id === id), 201)
+  }
+
+  const id = rest[0].toLowerCase()
+  if (!UUID_RE.test(id) || rest.length > 2) return res.fail(404, NOT_FOUND)
+  const cur = (await deps.repo.listPayments(trip.id)).find((x) => x.id === id)
+  if (!cur) return res.fail(404, NOT_FOUND)
+  const now = deps.now()
+  const changed = (ok: boolean) => (ok ? res.json(null, 204) : res.fail(409, '이미 처리됐어요. 새로고침해 주세요'))
+
+  if (rest.length === 2 && m === 'POST' && (rest[1] === 'receive' || rest[1] === 'unreceive')) {
+    if (!may(cur.toId)) return forbidden()
+    const [from, to] = rest[1] === 'receive' ? (['sent', 'received'] as const) : (['received', 'sent'] as const)
+    return changed(await deps.repo.setPaymentStatus(trip.id, id, from, to, now))
+  }
+  if (rest.length === 1 && m === 'DELETE') {
+    if (!may(cur.fromId)) return forbidden()
+    // 받는 사람이 확인한 뒤에는 보낸 사람이 지울 수 없다 (받는 사람이 '받음 취소'를 먼저). 관리자는 바로 지울 수 있다
+    if (cur.status === 'received' && me !== null) return res.fail(409, '받는 사람이 이미 확인했어요')
+    return changed(await deps.repo.deletePayment(trip.id, id, cur.status))
+  }
+  return res.fail(405, 'method not allowed')
 }

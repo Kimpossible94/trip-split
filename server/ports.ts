@@ -1,5 +1,5 @@
 import type { ReceiptScan, ScanFailReason } from '../src/lib/receipt.js'
-import type { Expense, Member, ScanStatus, Trip } from '../src/lib/types.js'
+import type { Expense, Member, Payment, ScanStatus, Trip } from '../src/lib/types.js'
 import type { SessionKind } from './auth.js'
 import type { Scanner } from './scan.js'
 
@@ -89,10 +89,25 @@ export interface Repo {
   getTrip(tripId: string): Promise<Trip | null>
   /** 이 방에서 가장 최근에 저장된 엔화 지출의 환율 */
   lastRate(tripId: string): Promise<number | null>
+  /** 날짜별 환율 캐시 (지난 날짜만) */
+  getFxRate(day: string): Promise<{ krwPerJpyE4: number; rateDate: string } | null>
+  putFxRate(day: string, krwPerJpyE4: number, rateDate: string): Promise<void>
+
+  /** 송금 기록 (오래된 순) */
+  listPayments(tripId: string): Promise<Payment[]>
+  /**
+   * '보냈어요' 기록. 지금 송금 기록이 expectedIdsHash(paymentIdsHash)와 같을 때만 넣는다 (계산 뒤 바뀌었으면 false).
+   * DB 함수 insert_settlement_payment가 advisory lock으로 직렬화한다
+   */
+  insertPayment(tripId: string, p: Pick<Payment, 'id' | 'fromId' | 'toId' | 'amountKrw'>, expectedIdsHash: string): Promise<boolean>
+  /** 상태가 from일 때만 to로 바꾼다. 바꿨으면 true */
+  setPaymentStatus(tripId: string, id: string, from: Payment['status'], to: Payment['status'], now: Date): Promise<boolean>
+  /** 상태가 status일 때만 지운다. 지웠으면 true */
+  deletePayment(tripId: string, id: string, status: Payment['status']): Promise<boolean>
 
   /** 이름이 겹치면 'duplicate'. position은 마지막 + 1. isAdmin이면 관리자 본인 멤버 */
   insertMember(tripId: string, member: Member, isAdmin?: boolean): Promise<Member | 'duplicate'>
-  /** 지웠으면 true, 없으면 false, 결제자로 남은 지출이 있으면(FK) 'in_use' */
+  /** 지웠으면 true, 없으면 false, 결제자로 남은 지출·송금 기록이 있으면(FK) 'in_use' */
   deleteMember(tripId: string, memberId: string): Promise<boolean | 'in_use'>
   memberStatuses(tripId: string, now: Date): Promise<MemberStatus[]>
 
@@ -174,5 +189,6 @@ export interface Deps {
   /** 응답을 보낸 뒤에도 끝까지 실행 (Vercel waitUntil). 테스트에서는 모아 두고 기다린다 */
   background: (p: Promise<unknown>) => void
   /** 환율 API (실패하면 null) */
-  fetchRate: () => Promise<{ krwPerJpyE4: number; date: string } | null>
+  /** date를 주면 그 날짜의 환율, 없으면 최신 */
+  fetchRate: (date?: string) => Promise<{ krwPerJpyE4: number; date: string } | null>
 }

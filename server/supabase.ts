@@ -2,7 +2,7 @@ import { createClient, type SupabaseClient, type SupabaseClientOptions } from '@
 import ws from 'ws'
 import { waitUntil } from '@vercel/functions'
 import type { ReceiptScan } from '../src/lib/receipt.js'
-import type { Member, ScanStatus, Trip } from '../src/lib/types.js'
+import type { Member, Payment, ScanStatus, Trip } from '../src/lib/types.js'
 import { LOCK_MS, MAX_FAILS, MAX_GLOBAL_FAILS, inviteStatus, newToken } from './auth.js'
 import { readServerConfig } from './config.js'
 import type {
@@ -35,6 +35,7 @@ interface ExpenseRow {
   split: StoredExpense['split']
   receipt_path: string | null
   amount_manual: boolean
+  rate_manual: boolean
   scan_status: ScanStatus
   scan_error: ScanError | null
   scan_result: ReceiptScan | null
@@ -55,6 +56,7 @@ const toExpense = (r: ExpenseRow): StoredExpense => ({
   split: r.split,
   ...(r.receipt_path ? { receiptPath: r.receipt_path } : {}),
   amountManual: r.amount_manual,
+  ...(r.rate_manual ? { rateManual: true } : {}),
   scanStatus: r.scan_status,
   ...(r.scan_error ? { scanError: r.scan_error } : {}),
   ...(r.scan_result ? { scanResult: r.scan_result } : {}),
@@ -89,11 +91,12 @@ const expensePatch = (e: StoredExpense) => ({
   split: e.split,
   receipt_path: e.receiptPath ?? null,
   amount_manual: e.amountManual,
+  rate_manual: e.currency === 'JPY' && !!e.rateManual,
 })
 
 const EXP_COLS =
   'id,trip_id,payer_id,store,date,amount,currency,krw_per_jpy_e4,participant_ids,split,receipt_path,' +
-  'amount_manual,scan_status,scan_error,scan_result,scan_lock,updated_at,created_at'
+  'amount_manual,rate_manual,scan_status,scan_error,scan_result,scan_lock,updated_at,created_at'
 
 type PgError = { message: string; code?: string } | null
 /** 사진 경로 unique index(migrations/006) 위반 */
@@ -138,6 +141,81 @@ export function supabaseRepo(db: SupabaseClient): Repo {
         adminMemberId: sorted.find((m) => m.is_admin)?.id ?? null,
       } satisfies Trip
     },
+    async getFxRate(day) {
+      const row = check(
+        await db
+          .from('fx_rates')
+          .select('krw_per_jpy_e4,rate_date')
+          .eq('day', day)
+          .maybeSingle<{ krw_per_jpy_e4: number; rate_date: string }>(),
+      )
+      return row ? { krwPerJpyE4: row.krw_per_jpy_e4, rateDate: row.rate_date } : null
+    },
+    async putFxRate(day, krwPerJpyE4, rateDate) {
+      check(await db.from('fx_rates').upsert({ day, krw_per_jpy_e4: krwPerJpyE4, rate_date: rateDate }))
+    },
+
+    async listPayments(tripId) {
+      type Row = {
+        id: string
+        from_member: string
+        to_member: string
+        amount_krw: number
+        status: Payment['status']
+        created_at: string
+        received_at: string | null
+      }
+      const rows = check(
+        await db
+          .from('settlement_payments')
+          .select('id,from_member,to_member,amount_krw,status,created_at,received_at')
+          .eq('trip_id', tripId)
+          .order('created_at')
+          .returns<Row[]>(),
+      )
+      return (rows ?? []).map((r) => ({
+        id: r.id,
+        fromId: r.from_member,
+        toId: r.to_member,
+        amountKrw: r.amount_krw,
+        status: r.status,
+        createdAt: r.created_at,
+        receivedAt: r.received_at,
+      }))
+    },
+    async insertPayment(tripId, p, expected) {
+      // 비교 + 넣기를 DB 함수 하나에서 (advisory lock): migrations/007_rates_payments.sql
+      const ok = check(
+        await db.rpc('insert_settlement_payment', {
+          p_id: p.id,
+          p_trip: tripId,
+          p_from: p.fromId,
+          p_to: p.toId,
+          p_amount: p.amountKrw,
+          p_expected: expected,
+        }),
+      ) as boolean | null
+      return ok === true
+    },
+    async setPaymentStatus(tripId, id, from, to, now) {
+      const rows = check(
+        await db
+          .from('settlement_payments')
+          .update({ status: to, received_at: to === 'received' ? now.toISOString() : null })
+          .eq('trip_id', tripId)
+          .eq('id', id)
+          .eq('status', from)
+          .select('id'),
+      )
+      return (rows ?? []).length > 0
+    },
+    async deletePayment(tripId, id, status) {
+      const rows = check(
+        await db.from('settlement_payments').delete().eq('trip_id', tripId).eq('id', id).eq('status', status).select('id'),
+      )
+      return (rows ?? []).length > 0
+    },
+
     async lastRate(tripId) {
       const row = check(
         await db
@@ -492,7 +570,7 @@ export function supabaseDeps(): Deps {
     newId: () => crypto.randomUUID(),
     newToken,
     now: () => new Date(),
-    fetchRate: () => fetchJpyKrwRate(),
+    fetchRate: (date) => fetchJpyKrwRate(fetch, date),
     scanner: cfg.geminiApiKey ? geminiScanner(new GoogleGenAI({ apiKey: cfg.geminiApiKey })) : null,
     // Vercel에서는 응답 뒤에도 함수가 maxDuration까지 기다린다. 그 밖(로컬)에서는 아무 일도 안 하고 promise는 그대로 돈다
     background: (p) => waitUntil(p.catch((err) => console.error('background task failed', err))),

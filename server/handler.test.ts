@@ -482,10 +482,13 @@ describe('지출별 환율', () => {
     const e = expense(trip)
     expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).body.krwPerJpyE4).toBe(82016)
   })
-  it('화면에서 고친 환율은 그대로 기록', async () => {
+  it('화면에서 고친 환율(rateManual)은 그대로 기록', async () => {
     const { trip, b } = await setup()
-    const e = expense(trip, { krwPerJpyE4: 91234 })
-    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).body.krwPerJpyE4).toBe(91234)
+    const e = expense(trip, { krwPerJpyE4: 91234, rateManual: true })
+    expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).body).toMatchObject({
+      krwPerJpyE4: 91234,
+      rateManual: true,
+    })
   })
   it('환율 API 실패 → 이 방의 마지막 환율 → 없으면 직접 입력 요구', async () => {
     const { trip, b } = await setup()
@@ -828,5 +831,170 @@ describe('보안 리뷰 (사진 경로·상한·정리·멤버 삭제 경합)', 
     expect((await admin.call('DELETE', `/api/trips/${trip.id}/members/${target.id}`)).status).toBe(409)
     repo.listExpenses = list
     expect((await admin.call('GET', `/api/trips/${trip.id}`)).body.members.map((m: { id: string }) => m.id)).toContain(target.id)
+  })
+})
+
+describe('일자별 환율', () => {
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const { b } = await join(tokens[0])
+    return { trip, b }
+  }
+  const put = (b: Browser, trip: Trip, e: Expense) => b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+  const scan: ReceiptScan = { store: '松屋', date: '2026-12-16', currency: 'JPY', items: [], adjustments: [], total: 890 }
+
+  it('지출 날짜의 환율을 쓰고, 지난 날짜는 DB에 캐시한다 (같은 날짜는 다시 부르지 않음)', async () => {
+    const { trip, b } = await setup()
+    env.state.ratesByDate['2026-12-15'] = { krwPerJpyE4: 80000, date: '2026-12-15' }
+    const a = expense(trip, { date: '2026-12-15', krwPerJpyE4: 99999 }) // 자동 환율(화면 값)은 날짜 환율로 바뀐다
+    expect((await put(b, trip, a)).body.krwPerJpyE4).toBe(80000)
+    expect(env.state.rateCalls).toEqual(['2026-12-15'])
+    const c = expense(trip, { date: '2026-12-15' })
+    expect((await put(b, trip, c)).body.krwPerJpyE4).toBe(80000)
+    expect((await b.call('GET', `/api/trips/${trip.id}/rate?date=2026-12-15`)).body).toEqual({
+      krwPerJpyE4: 80000,
+      source: 'cache',
+      date: '2026-12-15',
+    })
+    expect(env.state.rateCalls).toEqual(['2026-12-15'])
+  })
+
+  it('주말이면 환율 API가 준 직전 공표일을 함께 기록한다', async () => {
+    const { trip, b } = await setup()
+    env.state.ratesByDate['2026-12-13'] = { krwPerJpyE4: 81111, date: '2026-12-11' } // 일요일 → 금요일 값
+    expect((await b.call('GET', `/api/trips/${trip.id}/rate?date=2026-12-13`)).body).toEqual({
+      krwPerJpyE4: 81111,
+      source: 'api',
+      date: '2026-12-11',
+    })
+    expect((await b.call('GET', `/api/trips/${trip.id}/rate?date=2026-12-13`)).body.source).toBe('cache')
+  })
+
+  it('오늘 날짜는 캐시하지 않고, 미래 날짜는 최신 환율을 쓴다', async () => {
+    const { trip, b } = await setup()
+    await put(b, trip, expense(trip, { date: '2026-12-18' }))
+    await put(b, trip, expense(trip, { date: '2026-12-18' }))
+    await put(b, trip, expense(trip, { date: '2026-12-25' }))
+    expect(env.state.rateCalls).toEqual(['2026-12-18', '2026-12-18', undefined])
+  })
+
+  it('날짜를 고치면 환율도 그 날짜로, 사람이 고친 환율은 날짜를 바꿔도 그대로', async () => {
+    const { trip, b } = await setup()
+    env.state.ratesByDate['2026-12-16'] = { krwPerJpyE4: 79000, date: '2026-12-16' }
+    const e = expense(trip, { date: '2026-12-15' })
+    await put(b, trip, e)
+    expect((await put(b, trip, { ...e, date: '2026-12-16' })).body.krwPerJpyE4).toBe(79000)
+    const m = expense(trip, { date: '2026-12-15', krwPerJpyE4: 91234, rateManual: true })
+    await put(b, trip, m)
+    expect((await put(b, trip, { ...m, date: '2026-12-16' })).body.krwPerJpyE4).toBe(91234)
+    // 자동으로 되돌리면 다시 날짜 환율
+    expect((await put(b, trip, { ...m, date: '2026-12-16', rateManual: false })).body).toMatchObject({ krwPerJpyE4: 79000 })
+  })
+
+  it('분석으로 날짜가 바뀌면 환율도 영수증 날짜로 갱신, 사람이 고친 환율은 그대로', async () => {
+    const { trip, b } = await setup()
+    env.state.ratesByDate['2026-12-16'] = { krwPerJpyE4: 79000, date: '2026-12-16' }
+    env.state.scanResult = { ok: true, scan }
+    const up = async () => (await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)).body.path as string
+
+    const auto = expense(trip, { amount: null, store: '', date: '2026-12-18', receiptPath: await up() })
+    await put(b, trip, auto)
+    const manual = expense(trip, { amount: null, store: '', date: '2026-12-18', krwPerJpyE4: 91234, rateManual: true, receiptPath: await up() })
+    await put(b, trip, manual)
+    await env.flush()
+
+    const list = (await b.call('GET', `/api/trips/${trip.id}/expenses`)).body as Expense[]
+    expect(list.find((x) => x.id === auto.id)).toMatchObject({ date: '2026-12-16', amount: 890, krwPerJpyE4: 79000, scanStatus: 'done' })
+    expect(list.find((x) => x.id === manual.id)).toMatchObject({ date: '2026-12-16', amount: 890, krwPerJpyE4: 91234 })
+  })
+})
+
+describe('송금 완료 체크', () => {
+  /** 가(members[0])가 40000원을 냄 → 나·다·라가 가에게 10000원씩 */
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const phones = []
+    for (const t of tokens) phones.push((await join(t)).b)
+    const [ga] = phones
+    const e = expense(trip, { amount: 40000, currency: 'KRW', krwPerJpyE4: undefined })
+    expect((await ga.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).status).toBe(200)
+    const [A, B, C] = trip.members.map((m) => m.id)
+    return { admin, trip, phones, e, A, B, C }
+  }
+  const sent = (b: Browser, trip: Trip, fromId: string, toId: string, amountKrw: number) =>
+    b.call('POST', `/api/trips/${trip.id}/payments`, { fromId, toId, amountKrw })
+
+  it('보낸 사람이 보냈어요 → 받는 사람이 받았어요 → 완료', async () => {
+    const { trip, phones, A, B } = await setup()
+    const r = await sent(phones[1], trip, B, A, 10000)
+    expect(r.status).toBe(201)
+    expect(r.body).toMatchObject({ fromId: B, toId: A, amountKrw: 10000, status: 'sent' })
+    // 보낸 사람은 '받았어요'를 할 수 없다
+    expect((await phones[1].call('POST', `/api/trips/${trip.id}/payments/${r.body.id}/receive`)).status).toBe(403)
+    expect((await phones[0].call('POST', `/api/trips/${trip.id}/payments/${r.body.id}/receive`)).status).toBe(204)
+    const list = (await phones[2].call('GET', `/api/trips/${trip.id}/payments`)).body
+    expect(list).toHaveLength(1)
+    expect(list[0]).toMatchObject({ status: 'received' })
+    expect(list[0].receivedAt).toBeTruthy()
+  })
+
+  it('남은 송금과 금액이 다르거나, 다른 사람 송금을 보냈다고 하면 거절', async () => {
+    const { trip, phones, A, B, C } = await setup()
+    expect((await sent(phones[1], trip, B, A, 9999)).status).toBe(409)
+    expect((await sent(phones[1], trip, A, B, 10000)).status).toBe(403)
+    expect((await sent(phones[2], trip, B, A, 10000)).status).toBe(403)
+    expect((await sent(phones[1], trip, B, C, 10000)).status).toBe(409)
+  })
+
+  it('보냈어요를 동시에 두 번 눌러도 한 번만 기록된다', async () => {
+    const { trip, phones, A, B } = await setup()
+    const rs = await Promise.all([sent(phones[1], trip, B, A, 10000), sent(phones[1], trip, B, A, 10000)])
+    expect(rs.map((r) => r.status).sort()).toEqual([201, 409])
+    expect((await phones[1].call('GET', `/api/trips/${trip.id}/payments`)).body).toHaveLength(1)
+  })
+
+  it('취소: 받기 전에는 보낸 사람이, 받은 뒤에는 받는 사람이 먼저 받음 취소', async () => {
+    const { trip, phones, A, B } = await setup()
+    const id = (await sent(phones[1], trip, B, A, 10000)).body.id
+    expect((await phones[0].call('DELETE', `/api/trips/${trip.id}/payments/${id}`)).status).toBe(403)
+    expect((await phones[1].call('DELETE', `/api/trips/${trip.id}/payments/${id}`)).status).toBe(204)
+
+    const id2 = (await sent(phones[1], trip, B, A, 10000)).body.id
+    await phones[0].call('POST', `/api/trips/${trip.id}/payments/${id2}/receive`)
+    expect((await phones[1].call('DELETE', `/api/trips/${trip.id}/payments/${id2}`)).status).toBe(409)
+    expect((await phones[0].call('POST', `/api/trips/${trip.id}/payments/${id2}/unreceive`)).status).toBe(204)
+    expect((await phones[1].call('DELETE', `/api/trips/${trip.id}/payments/${id2}`)).status).toBe(204)
+    expect((await phones[1].call('GET', `/api/trips/${trip.id}/payments`)).body).toEqual([])
+  })
+
+  it('관리자는 누구 송금이든 처리할 수 있다', async () => {
+    const { admin, trip, A, B } = await setup()
+    const id = (await sent(admin, trip, B, A, 10000)).body.id
+    expect((await admin.call('POST', `/api/trips/${trip.id}/payments/${id}/receive`)).status).toBe(204)
+    expect((await admin.call('DELETE', `/api/trips/${trip.id}/payments/${id}`)).status).toBe(204)
+  })
+
+  it('송금 뒤 지출이 바뀌어도 기록 금액은 그대로이고, 늘어난 차액만 새로 보낼 수 있다', async () => {
+    const { trip, phones, e, A, B } = await setup()
+    await sent(phones[1], trip, B, A, 10000)
+    // 지출이 40000 → 44000: 나는 1000원을 더 보내야 한다
+    await phones[0].call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, { ...e, amount: 44000 })
+    expect((await sent(phones[1], trip, B, A, 11000)).status).toBe(409)
+    expect((await sent(phones[1], trip, B, A, 1000)).status).toBe(201)
+    const amounts = ((await phones[1].call('GET', `/api/trips/${trip.id}/payments`)).body as { amountKrw: number }[]).map(
+      (p) => p.amountKrw,
+    )
+    expect(amounts).toEqual([10000, 1000])
+  })
+
+  it('송금 기록이 있는 멤버는 지울 수 없다', async () => {
+    const { admin, trip, phones, A, B } = await setup()
+    await sent(phones[1], trip, B, A, 10000)
+    // 지출에서 빼더라도 송금 기록이 남아 있으면 409
+    const repo = env.deps.repo
+    repo.listExpenses = async () => []
+    expect((await admin.call('DELETE', `/api/trips/${trip.id}/members/${B}`)).status).toBe(409)
   })
 })

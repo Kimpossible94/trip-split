@@ -1,6 +1,7 @@
 // 테스트용 메모리 구현. Supabase 구현과 같은 규칙(지출·멤버 접근은 tripId 범위)을 따른다.
 import type { ReceiptScan, ScanResult } from '../src/lib/receipt.js'
-import type { Member } from '../src/lib/types.js'
+import type { Member, Payment } from '../src/lib/types.js'
+import { paymentIdsHash } from './payments.js'
 import { inviteStatus, loginLockedUntil, type LoginAttempt, type SessionKind } from './auth.js'
 import type { Deps, ReceiptStore, Repo, ScanError, ScanWrite, StoredExpense } from './ports.js'
 
@@ -44,6 +45,8 @@ export function memoryDeps() {
   /** 방·일본 날짜별 분석 시도 수 */
   const scanUsage = new Map<string, number>()
   const fileTimes = new Map<string, Date>()
+  const fxRates = new Map<string, { krwPerJpyE4: number; rateDate: string }>()
+  const payments: (Payment & { tripId: string })[] = []
   const expenses = new Map<string, ExpenseRow>()
   const files = new Map<string, Uint8Array>()
   let seq = 0
@@ -54,6 +57,10 @@ export function memoryDeps() {
     scanQueue: [] as ScanResult[],
     scanResult: { ok: false, reason: 'unreadable' } as ScanResult,
     scanned: [] as number[],
+    /** 날짜별 환율 (없으면 rate) */
+    ratesByDate: {} as Record<string, { krwPerJpyE4: number; date: string }>,
+    /** fetchRate에 넘어온 날짜 (캐시 확인용) */
+    rateCalls: [] as (string | undefined)[],
   }
   /** 응답 뒤에 돌린 작업 (waitUntil 대신). flush()로 기다린다 */
   const background: Promise<unknown>[] = []
@@ -119,6 +126,34 @@ export function memoryDeps() {
         adminMemberId: list.find((m) => m.isAdmin)?.id ?? null,
       }
     },
+    async getFxRate(day) {
+      return fxRates.get(day) ?? null
+    },
+    async putFxRate(day, krwPerJpyE4, rateDate) {
+      fxRates.set(day, { krwPerJpyE4, rateDate })
+    },
+    async listPayments(tripId) {
+      return payments.filter((p) => p.tripId === tripId).map(({ tripId: _t, ...p }) => (void _t, clone(p)))
+    },
+    // 비교와 넣기 사이에 await가 없으므로 원자적이다 (DB는 advisory lock)
+    async insertPayment(tripId, p, expected) {
+      if (paymentIdsHash(payments.filter((x) => x.tripId === tripId).map((x) => x.id)) !== expected) return false
+      payments.push({ ...p, tripId, status: 'sent', createdAt: new Date(clock).toISOString(), receivedAt: null })
+      return true
+    },
+    async setPaymentStatus(tripId, id, from, to, now) {
+      const p = payments.find((x) => x.id === id && x.tripId === tripId && x.status === from)
+      if (!p) return false
+      p.status = to
+      p.receivedAt = to === 'received' ? now.toISOString() : null
+      return true
+    },
+    async deletePayment(tripId, id, status) {
+      const i = payments.findIndex((x) => x.id === id && x.tripId === tripId && x.status === status)
+      if (i < 0) return false
+      payments.splice(i, 1)
+      return true
+    },
     async lastRate(tripId) {
       const list = [...expenses.values()]
         .filter((e) => e.tripId === tripId && e.currency === 'JPY' && e.krwPerJpyE4)
@@ -137,6 +172,7 @@ export function memoryDeps() {
       const m = members.get(memberId)
       if (!m || m.tripId !== tripId) return false
       if ([...expenses.values()].some((e) => e.payerId === memberId)) return 'in_use'
+      if (payments.some((p) => p.fromId === memberId || p.toId === memberId)) return 'in_use'
       members.delete(memberId)
       for (const [k, i] of invites) if (i.memberId === memberId) invites.delete(k)
       for (const [k, s] of sessions) if (s.memberId === memberId) sessions.delete(k)
@@ -322,7 +358,11 @@ export function memoryDeps() {
     newId: () => `00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`,
     newToken: () => `tok${String(++tokenSeq).padStart(40, '0')}`,
     now: () => new Date(clock),
-    fetchRate: async () => state.rate,
+    fetchRate: async (date) => {
+      state.rateCalls.push(date)
+      if (!state.rate) return null
+      return (date && state.ratesByDate[date]) || state.rate
+    },
     scanner: async (jpeg) => {
       state.scanned.push(jpeg.length)
       return state.scanQueue.shift() ?? state.scanResult

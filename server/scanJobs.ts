@@ -1,6 +1,6 @@
 import { scanAmount, type ScanFailReason, type ScanResult } from '../src/lib/receipt.js'
 import type { Deps, ScanError, ScanFinish, ScanJob, StoredExpense } from './ports.js'
-import { currentRate } from './rate.js'
+import { rateForDate } from './rate.js'
 
 /**
  * 영수증 비동기 분석.
@@ -31,6 +31,7 @@ export function backoffMs(attempts: number): number {
 /**
  * 인식 결과를 이 지출에 어떻게 반영할지 정한다 (순수 함수).
  * - 사람이 넣은 금액(amountManual)은 금액·통화·날짜를 덮어쓰지 않는다. 가게명은 비어 있을 때만 채운다
+ * - 환율은 최종 날짜(영수증 날짜 또는 입력 날짜)의 환율(rate)로 바꾼다. 사람이 고친 환율(rateManual)은 그대로
  * - 금액을 정할 수 없으면 확인 필요, 엔화인데 환율이 없으면 확인 필요(need_rate)
  * - 실패: 한도 초과·연결 문제는 MAX_ATTEMPTS까지, 읽지 못함·형식 오류는 MAX_UNREADABLE_ATTEMPTS까지 백오프 후 재시도
  */
@@ -47,24 +48,34 @@ export function decideScan(
   const store = scan.store?.trim().slice(0, 100)
   if (!e.store && store) f.store = store
 
+  const target = scanTarget(e, result)
   let amount = e.amount
-  let currency = e.currency
+  const currency = target.currency
   if (!e.amountManual) {
     amount = scanAmount(scan) ?? e.amount
-    currency = scan.currency ?? e.currency
     f.amount = amount
     f.currency = currency
-    if (scan.date && /^\d{4}-\d{2}-\d{2}$/.test(scan.date)) f.date = scan.date
+    if (target.date !== e.date) f.date = target.date
   }
   let hasRate = !!e.krwPerJpyE4
-  if (currency === 'JPY' && !hasRate && rate) {
-    f.krwPerJpyE4 = rate
+  if (currency === 'JPY' && !keepsRate(e) && rate) {
+    if (rate !== e.krwPerJpyE4) f.krwPerJpyE4 = rate
     hasRate = true
   }
   if (amount === null) return { ...f, status: 'needs_review', error: 'unreadable' }
   if (currency === 'JPY' && !hasRate) return { ...f, status: 'needs_review', error: 'need_rate' }
   return f
 }
+
+/** 분석을 반영한 뒤의 통화·날짜 (사람이 넣은 금액이면 통화·날짜도 사람 것) */
+export function scanTarget(e: StoredExpense, result: ScanResult): { currency: StoredExpense['currency']; date: string } {
+  if (!result.ok || e.amountManual) return { currency: e.currency, date: e.date }
+  const d = result.scan.date
+  return { currency: result.scan.currency ?? e.currency, date: d && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : e.date }
+}
+
+/** 사람이 고친 환율은 그대로 둔다 */
+const keepsRate = (e: StoredExpense) => !!e.rateManual && !!e.krwPerJpyE4
 
 function failure(reason: ScanFailReason, attempts: number, now: Date): ScanFinish {
   const max =
@@ -91,9 +102,10 @@ async function runJob(deps: Deps, job: ScanJob): Promise<void> {
     // 지워졌거나, 잠금이 넘어갔으면(새 사진으로 다시 대기 등) 손대지 않는다
     if (!row || row.lock !== job.lock) return
     const e = row.expense
-    const needsRate =
-      result.ok && !e.krwPerJpyE4 && (e.amountManual ? e.currency : (result.scan.currency ?? e.currency)) === 'JPY'
-    const rate = needsRate ? (await currentRate(deps, job.tripId)).krwPerJpyE4 : null
+    // 최종 날짜의 환율 (사람이 고친 환율이면 구하지 않는다)
+    const target = scanTarget(e, result)
+    const needsRate = result.ok && target.currency === 'JPY' && !keepsRate(e)
+    const rate = needsRate ? (await rateForDate(deps, job.tripId, target.date)).krwPerJpyE4 : null
     const f = decideScan(e, job.attempts, result, rate, deps.now())
     if (await deps.repo.finishScan(job.expenseId, job.lock, row.version, f, deps.now())) return
   }

@@ -34,8 +34,10 @@ export const expenseSchema = z.object({
   /** null: 사진만 올리고 금액은 자동 분석에 맡김 (사진이 있어야 한다) */
   amount: money.nullable(),
   currency: z.enum(['JPY', 'KRW']),
-  /** 없으면 서버가 환율 API → 그 방의 마지막 환율 순으로 채운다 */
+  /** rateManual이 아니면 서버가 지출 날짜의 환율로 바꾼다 (실패하면 이 값 → 그 방의 마지막 환율) */
   krwPerJpyE4: rate.optional(),
+  /** 사람이 직접 고친 환율이면 true: 그대로 저장하고 자동 환율로 덮어쓰지 않는다 */
+  rateManual: z.boolean().optional(),
   participantIds: z.array(z.string()).min(1),
   split: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('equal') }),
@@ -45,6 +47,13 @@ export const expenseSchema = z.object({
 })
 
 export type ExpenseInput = z.infer<typeof expenseSchema>
+
+/** '보냈어요': 화면에 보인 남은 송금 한 줄 (서버가 다시 계산해 같을 때만 기록) */
+export const paymentSchema = z.object({
+  fromId: z.string().regex(UUID_RE),
+  toId: z.string().regex(UUID_RE),
+  amountKrw: z.number().int().positive().max(1_000_000_000),
+})
 
 export function receiptPathOk(tripId: string, path: string): boolean {
   const [dir, file, ...rest] = path.split('/')
