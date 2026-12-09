@@ -5,6 +5,8 @@ import { newToken } from './auth.js'
 import { readServerConfig } from './config.js'
 import type { Deps, MemberStatus, ReceiptStore, Repo, SessionRecord, StoredExpense, TripSummary } from './ports.js'
 import { fetchJpyKrwRate } from './rate.js'
+import { geminiScanner } from './scan.js'
+import { GoogleGenAI } from '@google/genai'
 
 const BUCKET = 'receipts'
 
@@ -323,6 +325,15 @@ export function supabaseReceipts(db: SupabaseClient): ReceiptStore {
     async remove(paths) {
       check(await bucket().remove(paths))
     },
+    async download(path) {
+      const r = await bucket().download(path)
+      if (r.error) {
+        // 없는 파일은 null, 그 밖의 오류는 던진다
+        if (/not found|does not exist/i.test(r.error.message)) return null
+        throw new Error(`supabase storage: ${r.error.message}`)
+      }
+      return new Uint8Array(await r.data.arrayBuffer())
+    },
   }
 }
 
@@ -348,6 +359,7 @@ export function supabaseDeps(): Deps {
     newToken,
     now: () => new Date(),
     fetchRate: () => fetchJpyKrwRate(),
+    scanner: cfg.geminiApiKey ? geminiScanner(new GoogleGenAI({ apiKey: cfg.geminiApiKey })) : null,
   }
   return cached
 }

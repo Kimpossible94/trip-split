@@ -33,7 +33,7 @@ export interface ReceiptScan {
 }
 
 /** 인식 실패 사유. 어느 경우든 "직접 입력"으로 넘어간다 */
-export type ScanFailReason = 'rate_limit' | 'unreadable' | 'invalid' | 'network'
+export type ScanFailReason = 'rate_limit' | 'unreadable' | 'invalid' | 'network' | 'unavailable'
 
 export type ScanResult = { ok: true; scan: ReceiptScan } | { ok: false; reason: ScanFailReason }
 
@@ -42,6 +42,7 @@ export const SCAN_FAIL_MESSAGE: Record<ScanFailReason, string> = {
   unreadable: '영수증을 읽지 못했어요. 직접 입력해 주세요.',
   invalid: '인식 결과가 올바르지 않아요. 직접 입력해 주세요.',
   network: '인식 서버에 연결하지 못했어요. 직접 입력해 주세요.',
+  unavailable: '지금은 영수증 인식을 쓸 수 없어요. 직접 입력해 주세요.',
 }
 
 export interface ScanDraft {

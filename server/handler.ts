@@ -1,3 +1,4 @@
+import type { ScanResult } from '../src/lib/receipt.js'
 import { expenseShares } from '../src/lib/split.js'
 import type { Expense, Trip } from '../src/lib/types.js'
 import {
@@ -24,7 +25,9 @@ import {
   loginSchema,
   memberNameSchema,
   newTripSchema,
+  receiptPathOk,
   redeemSchema,
+  scanSchema,
 } from './validate.js'
 
 export const SIGNED_URL_TTL_SEC = 60 * 60
@@ -206,6 +209,18 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
       return res.json(null, 204)
     }
     return res.fail(405, 'method not allowed')
+  }
+
+  // ---- POST /api/trips/:tripId/receipts/scan {path} : 올린 사진을 Gemini로 읽는다
+  if (seg[2] === 'receipts' && seg[3] === 'scan' && seg.length === 4) {
+    if (m !== 'POST') return res.fail(405, 'method not allowed')
+    const p = scanSchema.safeParse(await readJson(req))
+    if (!p.success || !receiptPathOk(tripId, p.data.path)) return res.fail(400, '영수증 경로가 올바르지 않아요')
+    if (!deps.scanner) return res.json({ ok: false, reason: 'unavailable' } satisfies ScanResult)
+    const jpeg = await deps.receipts.download(p.data.path)
+    if (!jpeg) return res.fail(404, NOT_FOUND)
+    // 인식 실패는 에러가 아니라 "직접 입력"으로 넘어가는 정상 응답 (200 + ok:false)
+    return res.json(await deps.scanner(jpeg))
   }
 
   // ---- POST /api/trips/:tripId/receipts (본문: JPEG 바이트)

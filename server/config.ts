@@ -6,6 +6,8 @@ export interface ServerConfig {
   supabaseKey: string
   adminPassword: string
   sessionSecret: string
+  /** 없으면 영수증 인식만 꺼진다 (직접 입력은 그대로) */
+  geminiApiKey: string | null
 }
 
 const REQUIRED = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'ADMIN_PASSWORD', 'SESSION_SECRET'] as const
@@ -49,5 +51,6 @@ export function readServerConfig(env: Record<string, string | undefined>): Serve
     supabaseKey: key,
     adminPassword: env.ADMIN_PASSWORD!,
     sessionSecret,
+    geminiApiKey: env.GEMINI_API_KEY?.trim() || null,
   }
 }

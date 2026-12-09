@@ -411,6 +411,38 @@ describe('영수증 사진', () => {
       expect((await b.call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)).status).toBe(400)
     }
   })
+  it('인식: 이 방에 올린 사진만 읽고, 결과(성공·실패)를 그대로 돌려준다', async () => {
+    const { admin, trip, b } = await setup()
+    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
+    env.state.scanResult = { ok: false, reason: 'rate_limit' }
+    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: up.body.path })).body).toEqual({
+      ok: false,
+      reason: 'rate_limit',
+    })
+    expect(env.state.scanned).toEqual([JPEG.length])
+
+    // 다른 방 사진 경로 → 400, 다른 방 URL → 404, 없는 사진 → 404
+    const other = (await makeTrip(admin, 'B')).trip
+    const otherUp = await admin.call('POST', `/api/trips/${other.id}/receipts`, JPEG, jpegHeaders)
+    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: otherUp.body.path })).status).toBe(400)
+    expect((await b.call('POST', `/api/trips/${other.id}/receipts/scan`, { path: otherUp.body.path })).status).toBe(404)
+    const missing = `${trip.id}/${crypto.randomUUID()}.jpg`
+    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: missing })).status).toBe(404)
+    expect(env.state.scanned).toHaveLength(1)
+  })
+  it('인식: GEMINI_API_KEY가 없으면 unavailable (직접 입력으로)', async () => {
+    const { trip, b } = await setup()
+    const up = await b.call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)
+    env.deps.scanner = null
+    expect((await b.call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: up.body.path })).body).toEqual({
+      ok: false,
+      reason: 'unavailable',
+    })
+  })
+  it('인식: 세션 없으면 401', async () => {
+    const { trip } = await setup()
+    expect((await browser().call('POST', `/api/trips/${trip.id}/receipts/scan`, { path: 'x' })).status).toBe(401)
+  })
   it('JPEG가 아니면 거부', async () => {
     const { trip, b } = await setup()
     expect((await b.call('POST', `/api/trips/${trip.id}/receipts`, new Uint8Array([1, 2, 3]), jpegHeaders)).status).toBe(415)

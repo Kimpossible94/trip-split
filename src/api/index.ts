@@ -4,7 +4,6 @@
  */
 import type { ScanResult } from '../lib/receipt'
 import type { Expense, Member, Trip } from '../lib/types'
-import { mockScanReceipt } from './mockScan'
 
 export class ApiError extends Error {
   readonly status: number
@@ -99,8 +98,8 @@ export const api = {
   uploadReceipt: (tripId: string, jpeg: Blob) =>
     request<{ path: string; url: string }>('POST', `${t(tripId)}/receipts`, jpeg, 'image/jpeg'),
 
-  /** ④ 단계 전까지는 목 */
-  scanReceipt: (_tripId: string, file: Blob): Promise<ScanResult> => mockScanReceipt(file),
+  /** 올린 사진을 서버가 Gemini로 읽는다. 인식 실패도 정상 응답(ok: false)으로 온다 */
+  scanReceipt: (tripId: string, path: string) => request<ScanResult>('POST', `${t(tripId)}/receipts/scan`, { path }),
 }
 
 export const inviteUrl = (token: string) => `${location.origin}/join#${token}`

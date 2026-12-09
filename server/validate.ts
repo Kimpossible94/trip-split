@@ -15,6 +15,7 @@ const rate = z.number().int().min(1).max(100_000_000)
 
 export const memberNameSchema = z.object({ name: z.string().trim().min(1).max(20) })
 export const loginSchema = z.object({ password: z.string().min(1).max(200) })
+export const scanSchema = z.object({ path: z.string().max(200) })
 export const redeemSchema = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/) })
 
 const itemSchema = z.object({

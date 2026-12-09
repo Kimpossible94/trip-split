@@ -31,7 +31,7 @@ npx vercel dev  # 화면 + /api (Vercel 로그인·link, 환경변수 필요)
 환경변수 이름은 `env.example` 참고. `SESSION_SECRET`은 32자 이상 랜덤 값:
 `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`
 
-영수증 인식은 아직 목이라 항상 같은 편의점 영수증 결과를 돌려주고, 파일 이름에 `fail`이 들어 있으면 한도 초과 흐름을 보여준다.
+영수증 인식은 서버(`server/scan.ts`)가 Gemini 무료 티어로 한다. 기본은 `gemini-3.5-flash-lite`, 혼잡(503)·타임아웃이면 `gemini-3.8-flash`로 한 번만 다시 시도한다. 한도 초과(429)·인식 실패·검증 실패면 이유를 보여주고 직접 입력으로 넘어간다. `GEMINI_API_KEY`가 없으면 인식만 꺼진다.
 
 ## 나중에
 

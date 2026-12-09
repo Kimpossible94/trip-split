@@ -17,7 +17,12 @@ describe('readServerConfig', () => {
       supabaseKey: 'sb_secret_xxxxxxxx',
       adminPassword: 'pw',
       sessionSecret: 'x'.repeat(32),
+      geminiApiKey: null,
     })
+  })
+  it('GEMINI_API_KEY는 선택 (없으면 인식만 꺼짐)', () => {
+    expect(readServerConfig({ ...base, GEMINI_API_KEY: ' k ' }).geminiApiKey).toBe('k')
+    expect(readServerConfig({ ...base, GEMINI_API_KEY: '' }).geminiApiKey).toBeNull()
   })
   it('REST 주소(/rest/v1/)나 끝 슬래시가 붙어 있어도 origin만 쓴다', () => {
     expect(readServerConfig({ ...base, SUPABASE_URL: 'https://abcd.supabase.co/rest/v1/' }).supabaseUrl).toBe(

@@ -1,5 +1,6 @@
 import type { Expense, Member, Trip } from '../src/lib/types.js'
 import type { SessionKind } from './auth.js'
+import type { Scanner } from './scan.js'
 
 /** 저장되는 지출 (서명 URL 없음) */
 export type StoredExpense = Omit<Expense, 'receiptUrl'>
@@ -73,6 +74,8 @@ export interface ReceiptStore {
   /** path → 서명 URL */
   signedUrls(paths: string[], expiresInSec: number): Promise<Record<string, string>>
   remove(paths: string[]): Promise<void>
+  /** 없으면 null */
+  download(path: string): Promise<Uint8Array | null>
 }
 
 export interface Config {
@@ -87,6 +90,8 @@ export interface Deps {
   newId: () => string
   newToken: () => string
   now: () => Date
+  /** 영수증 인식. GEMINI_API_KEY가 없으면 null */
+  scanner: Scanner | null
   /** 환율 API (실패하면 null) */
   fetchRate: () => Promise<{ krwPerJpyE4: number; date: string } | null>
 }

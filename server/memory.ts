@@ -1,4 +1,5 @@
 // 테스트용 메모리 구현. Supabase 구현과 같은 규칙(지출·멤버 접근은 tripId 범위)을 따른다.
+import type { ScanResult } from '../src/lib/receipt.js'
 import type { Member } from '../src/lib/types.js'
 import type { SessionKind } from './auth.js'
 import type { Deps, ReceiptStore, Repo, StoredExpense } from './ports.js'
@@ -36,7 +37,11 @@ export function memoryDeps() {
   const files = new Map<string, Uint8Array>()
   let seq = 0
   let clock = new Date('2026-12-18T00:00:00.000Z').getTime()
-  const state = { rate: { krwPerJpyE4: 82016, date: '2026-12-09' } as { krwPerJpyE4: number; date: string } | null }
+  const state = {
+    rate: { krwPerJpyE4: 82016, date: '2026-12-09' } as { krwPerJpyE4: number; date: string } | null,
+    scanResult: { ok: false, reason: 'unreadable' } as ScanResult,
+    scanned: [] as number[],
+  }
 
   const clone = <T>(v: T): T => structuredClone(v)
   const strip = (e: ExpenseRow): StoredExpense => {
@@ -177,6 +182,9 @@ export function memoryDeps() {
     async remove(paths) {
       for (const p of paths) files.delete(p)
     },
+    async download(path) {
+      return files.get(path) ?? null
+    },
   }
 
   let tokenSeq = 0
@@ -188,6 +196,10 @@ export function memoryDeps() {
     newToken: () => `tok${String(++tokenSeq).padStart(40, '0')}`,
     now: () => new Date(clock),
     fetchRate: async () => state.rate,
+    scanner: async (jpeg) => {
+      state.scanned.push(jpeg.length)
+      return state.scanResult
+    },
   }
   return {
     deps,

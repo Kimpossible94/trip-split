@@ -63,18 +63,19 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
       setScanMsg('사진을 열지 못했어요. 다른 사진을 고르거나 직접 입력해 주세요.')
       return
     }
-    const [upload, result] = await Promise.all([
-      api.uploadReceipt(trip.id, jpeg).catch((e: Error) => e),
-      // 목 인식은 파일 이름으로 실패를 흉내 내서 원본 File을 넘긴다 (④에서 jpeg로 교체)
-      api.scanReceipt(trip.id, file).catch(() => ({ ok: false as const, reason: 'network' as const })),
-    ])
-    if (upload instanceof Error) {
+    let upload: { path: string; url: string }
+    try {
+      upload = await api.uploadReceipt(trip.id, jpeg)
+    } catch (e) {
       setScanState('failed')
-      setScanMsg(`사진을 올리지 못했어요: ${upload.message}`)
+      setScanMsg(`사진을 올리지 못했어요: ${(e as Error).message}`)
       return
     }
     setReceiptPath(upload.path)
     setReceiptUrl(upload.url)
+    const result = await api
+      .scanReceipt(trip.id, upload.path)
+      .catch(() => ({ ok: false as const, reason: 'network' as const }))
     if (!result.ok) {
       setScanState('failed')
       setScanMsg(SCAN_FAIL_MESSAGE[result.reason])
