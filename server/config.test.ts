@@ -1,0 +1,50 @@
+import { describe, expect, it } from 'vitest'
+import { readServerConfig } from './config'
+
+const jwt = (role: string) =>
+  ['e30', Buffer.from(JSON.stringify({ role })).toString('base64url'), 'sig'].join('.')
+const base = {
+  SUPABASE_URL: 'https://abcd.supabase.co',
+  SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_xxxxxxxx',
+  ADMIN_PASSWORD: 'pw',
+  SESSION_SECRET: 'x'.repeat(32),
+}
+
+describe('readServerConfig', () => {
+  it('정상 값', () => {
+    expect(readServerConfig(base)).toEqual({
+      supabaseUrl: 'https://abcd.supabase.co',
+      supabaseKey: 'sb_secret_xxxxxxxx',
+      adminPassword: 'pw',
+      sessionSecret: 'x'.repeat(32),
+    })
+  })
+  it('REST 주소(/rest/v1/)나 끝 슬래시가 붙어 있어도 origin만 쓴다', () => {
+    expect(readServerConfig({ ...base, SUPABASE_URL: 'https://abcd.supabase.co/rest/v1/' }).supabaseUrl).toBe(
+      'https://abcd.supabase.co',
+    )
+    expect(readServerConfig({ ...base, SUPABASE_URL: ' https://abcd.supabase.co/ ' }).supabaseUrl).toBe(
+      'https://abcd.supabase.co',
+    )
+  })
+  it('legacy service_role JWT는 통과', () => {
+    expect(readServerConfig({ ...base, SUPABASE_SERVICE_ROLE_KEY: jwt('service_role') }).supabaseKey).toBe(jwt('service_role'))
+  })
+  it('브라우저용 키(publishable / anon JWT)는 거부', () => {
+    expect(() => readServerConfig({ ...base, SUPABASE_SERVICE_ROLE_KEY: 'sb_publishable_abc' })).toThrow(/브라우저용/)
+    expect(() => readServerConfig({ ...base, SUPABASE_SERVICE_ROLE_KEY: jwt('anon') })).toThrow(/브라우저용/)
+  })
+  it('빠진 값·짧은 SESSION_SECRET·잘못된 URL', () => {
+    expect(() => readServerConfig({ ...base, ADMIN_PASSWORD: '' })).toThrow('환경변수 없음: ADMIN_PASSWORD')
+    expect(() => readServerConfig({ ...base, SESSION_SECRET: 'short' })).toThrow(/32자/)
+    expect(() => readServerConfig({ ...base, SUPABASE_URL: 'abcd.supabase.co' })).toThrow(/형식/)
+    expect(() => readServerConfig({ ...base, SUPABASE_URL: 'http://abcd.supabase.co' })).toThrow(/https/)
+  })
+  it('에러 메시지에 값이 들어가지 않는다', () => {
+    try {
+      readServerConfig({ ...base, SUPABASE_SERVICE_ROLE_KEY: 'sb_publishable_SECRETVALUE' })
+    } catch (e) {
+      expect((e as Error).message).not.toContain('SECRETVALUE')
+    }
+  })
+})

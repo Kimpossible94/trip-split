@@ -1,6 +1,8 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import { createClient, type SupabaseClient, type SupabaseClientOptions } from '@supabase/supabase-js'
+import ws from 'ws'
 import type { Member, Trip } from '../src/lib/types.js'
 import { newToken } from './auth.js'
+import { readServerConfig } from './config.js'
 import type { Deps, MemberStatus, ReceiptStore, Repo, SessionRecord, StoredExpense, TripSummary } from './ports.js'
 import { fetchJpyKrwRate } from './rate.js'
 
@@ -312,23 +314,24 @@ export function supabaseReceipts(db: SupabaseClient): ReceiptStore {
   }
 }
 
+type RealtimeTransport = NonNullable<NonNullable<SupabaseClientOptions<'public'>['realtime']>['transport']>
+
 let cached: Deps | null = null
 
 /** 환경변수에서 의존성을 만든다. 빠진 값이 있으면 이름만 담아 에러 (값은 로그에 남기지 않는다) */
 export function supabaseDeps(): Deps {
   if (cached) return cached
-  const env = process.env
-  const missing = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'ADMIN_PASSWORD', 'SESSION_SECRET'].filter((k) => !env[k])
-  if (missing.length) throw new Error(`환경변수 없음: ${missing.join(', ')}`)
-  if (env.SESSION_SECRET!.length < 32) throw new Error('SESSION_SECRET은 32자 이상이어야 해요')
+  const cfg = readServerConfig(process.env)
   // 새 방식 secret 키(sb_secret_...)와 legacy service_role JWT 둘 다 그대로 넣으면 된다
-  const db = createClient(env.SUPABASE_URL!, env.SUPABASE_SERVICE_ROLE_KEY!, {
+  const db = createClient(cfg.supabaseUrl, cfg.supabaseKey, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    // realtime은 쓰지 않지만 Node 22 미만(로컬 Node 20 등)은 WebSocket이 없어 createClient가 실패하므로 ws를 넘긴다
+    ...(typeof globalThis.WebSocket === 'undefined' ? { realtime: { transport: ws as unknown as RealtimeTransport } } : {}),
   })
   cached = {
     repo: supabaseRepo(db),
     receipts: supabaseReceipts(db),
-    config: { adminPassword: env.ADMIN_PASSWORD!, sessionSecret: env.SESSION_SECRET! },
+    config: { adminPassword: cfg.adminPassword, sessionSecret: cfg.sessionSecret },
     newId: () => crypto.randomUUID(),
     newToken,
     now: () => new Date(),
