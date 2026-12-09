@@ -60,6 +60,7 @@
 
 ## 검증 방법
 - `npm run test` (정산 로직 단위 테스트), `npm run lint`, `npm run build`
+- 확인용 임시 파일·설정·스크립트는 프로젝트 폴더가 아니라 스크래치패드에 만든다. `rm`은 확인 대상이라 작업이 멈추므로 정리할 때 `rm`을 쓰지 않는다
 - 화면은 모바일 크기로 확인한다. iOS Safari에서 "홈 화면에 추가"와 카메라 촬영(`<input type="file" accept="image/*" capture="environment">`)이 되는지가 중요하다
 
 ## 커밋
