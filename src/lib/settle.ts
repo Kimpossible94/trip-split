@@ -1,6 +1,6 @@
 import { allocate, toKrw } from './money.js'
 import { expenseShares } from './split.js'
-import { isCounted, type CountedExpense, type Expense, type Shares, type Trip } from './types.js'
+import { isCounted, type CountedExpense, type Expense, type Payment, type Shares, type Trip } from './types.js'
 
 /** 지출 총액의 원화 금액 (지출에 저장된 환율로) */
 export function expenseKrw(e: CountedExpense): number {
@@ -168,4 +168,92 @@ function settleGroup(group: { memberId: string; balanceKrw: number }[]): Transfe
     debtor.balanceKrw += amt
   }
   return out
+}
+
+/**
+ * 기록된 송금(보냄·받음 모두)을 반영한 남은 차액. 보낸 사람은 +, 받은 사람은 − 만큼 줄어든다.
+ * 송금 기록에만 있는 id(삭제된 멤버 등)도 끝에 넣어 합 0을 지킨다
+ */
+export function applyPayments<B extends { memberId: string; balanceKrw: number }>(
+  balances: B[],
+  payments: Pick<Payment, 'fromId' | 'toId' | 'amountKrw'>[],
+): { memberId: string; balanceKrw: number }[] {
+  const out = new Map(balances.map((b) => [b.memberId, b.balanceKrw]))
+  for (const p of payments) {
+    out.set(p.fromId, (out.get(p.fromId) ?? 0) + p.amountKrw)
+    out.set(p.toId, (out.get(p.toId) ?? 0) - p.amountKrw)
+  }
+  return [...out].map(([memberId, balanceKrw]) => ({ memberId, balanceKrw }))
+}
+
+/** 정산 전체: 원래 차액, 송금 기록을 뺀 남은 차액, 남은 최소 송금 */
+export function settlementState(trip: Pick<Trip, 'members'>, expenses: Expense[], payments: Payment[]) {
+  const balances = computeBalances(trip, expenses)
+  const remaining = applyPayments(balances, payments)
+  return { balances, remaining, transfers: minTransfers(remaining) }
+}
+
+export interface LedgerRow {
+  expense: CountedExpense
+  /** 이 사람이 낸 돈 (결제자면 원화 총액) */
+  paidKrw: number
+  /** 이 사람 몫 */
+  shareKrw: number
+  /** paid − share */
+  netKrw: number
+}
+
+/** 한 사람의 차액을 만든 지출 건별 내역 (관련 없는 지출은 뺀다). netKrw 합 = 그 사람의 차액 */
+export function memberLedger(trip: Pick<Trip, 'members'>, expenses: Expense[], memberId: string): LedgerRow[] {
+  const order = settlementOrder(trip, expenses)
+  const rows: LedgerRow[] = []
+  for (const e of expenses.filter(isCounted)) {
+    const paidKrw = e.payerId === memberId ? expenseKrw(e) : 0
+    const shareKrw = expenseSharesKrw(e, order)[memberId] ?? 0
+    if (paidKrw === 0 && shareKrw === 0) continue
+    rows.push({ expense: e, paidKrw, shareKrw, netKrw: paidKrw - shareKrw })
+  }
+  return rows.sort((a, b) => a.expense.date.localeCompare(b.expense.date) || a.expense.createdAt.localeCompare(b.expense.createdAt))
+}
+
+/** 날짜별 합계 (원화). 금액이 아직 없는 지출은 뺀다 */
+export function dayTotals(trip: Pick<Trip, 'members'>, expenses: Expense[], me: string | null) {
+  const order = settlementOrder(trip, expenses)
+  const out = new Map<string, { totalKrw: number; mineKrw: number }>()
+  for (const e of expenses.filter(isCounted)) {
+    const t = out.get(e.date) ?? { totalKrw: 0, mineKrw: 0 }
+    t.totalKrw += expenseKrw(e)
+    if (me) t.mineKrw += expenseSharesKrw(e, order)[me] ?? 0
+    out.set(e.date, t)
+  }
+  return out
+}
+
+const md = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`
+
+/**
+ * 카톡에 붙여 넣을 정산 결과:
+ * 여행 정산 (12/18~12/22)
+ * 민수 → 영범 12,300원
+ */
+export function settlementText(
+  expenses: Expense[],
+  transfers: Transfer[],
+  nameOf: (id: string) => string,
+  done: Pick<Payment, 'fromId' | 'toId' | 'amountKrw' | 'status'>[] = [],
+): string {
+  const dates = expenses.map((e) => e.date).sort()
+  const range = dates.length === 0 ? '' : dates[0] === dates.at(-1) ? md(dates[0]) : `${md(dates[0])}~${md(dates.at(-1)!)}`
+  const won = (n: number) => `${n.toLocaleString('ko-KR')}원`
+  const lines = [`여행 정산${range ? ` (${range})` : ''}`]
+  if (transfers.length === 0) lines.push(done.length ? '남은 송금 없음' : '보낼 돈이 없어요')
+  for (const t of transfers) lines.push(`${nameOf(t.from)} → ${nameOf(t.to)} ${won(t.amountKrw)}`)
+  if (done.length) {
+    lines.push('', '송금 기록')
+    for (const p of done)
+      lines.push(`${nameOf(p.fromId)} → ${nameOf(p.toId)} ${won(p.amountKrw)} (${p.status === 'received' ? '완료' : '보냄'})`)
+  }
+  const pending = expenses.filter((e) => !isCounted(e)).length
+  if (pending) lines.push('', `※ 금액이 정해지지 않은 지출 ${pending}건은 빠져 있어요`)
+  return lines.join('\n')
 }

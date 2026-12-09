@@ -46,6 +46,8 @@ export interface Expense {
   currency: Currency
   /** 이 지출의 환율: 1엔 = ?원의 10^4 배 정수 (9.1234원 → 91234). 엔화 지출에는 필수 */
   krwPerJpyE4?: number
+  /** 사람이 직접 고친 환율이면 true (날짜별 자동 환율로 덮어쓰지 않는다) */
+  rateManual?: boolean
   participantIds: string[]
   split: SplitMode
   /** receipts 버킷 안의 경로 (<tripId>/<uuid>.jpg) */
@@ -67,3 +69,17 @@ export const isCounted = (e: Expense): e is CountedExpense => e.amount !== null
 
 /** 멤버 ID → 금액 */
 export type Shares = Record<string, number>
+
+/**
+ * 송금 기록. 보낸 사람이 '보냈어요'(sent) → 받는 사람이 '받았어요'(received).
+ * 금액은 기록할 때의 스냅샷이다. 이후 지출이 바뀌면 남은 송금은 (정산 차액 − 기록된 송금)으로 다시 계산한다
+ */
+export interface Payment {
+  id: string
+  fromId: string
+  toId: string
+  amountKrw: number
+  status: 'sent' | 'received'
+  createdAt: string
+  receivedAt: string | null
+}
