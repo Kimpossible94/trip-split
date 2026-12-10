@@ -34,7 +34,8 @@ async function request<T>(method: string, path: string, body?: unknown, contentT
 
 export interface Session {
   admin: boolean
-  member: { tripId: string; memberId: string; name: string } | null
+  /** 초대 링크로 들어간 방마다 하나 */
+  members: { tripId: string; memberId: string; name: string }[]
 }
 
 export interface TripSummary {
@@ -72,8 +73,10 @@ export const api = {
   logout: () => request<void>('POST', '/logout'),
   redeemInvite: (token: string) => request<{ tripId: string; memberId: string }>('POST', '/invites/redeem', { token }),
 
-  // 관리자
+  /** 관리자는 모든 방, 친구는 초대받은 방 */
   listTrips: () => request<TripSummary[]>('GET', '/trips'),
+
+  // 관리자
   createTrip: (name: string, adminName?: string) =>
     request<Trip>('POST', '/trips', adminName ? { name, adminName } : { name }),
   memberStatuses: (tripId: string) => request<MemberStatus[]>('GET', `${t(tripId)}/members`),

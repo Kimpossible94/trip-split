@@ -82,8 +82,7 @@ export interface SessionRecord {
  * DB 접근. 지출·멤버 메서드는 tripId를 받아 그 방 안에서만 동작해야 한다.
  */
 export interface Repo {
-  /** 여행방이 이미 있으면(전체 1개 제한) 'exists' */
-  insertTrip(trip: Omit<Trip, 'members' | 'adminMemberId'>): Promise<void | 'exists'>
+  insertTrip(trip: Omit<Trip, 'members' | 'adminMemberId'>): Promise<void>
   listTrips(): Promise<TripSummary[]>
   /** 멤버는 position 순서 */
   getTrip(tripId: string): Promise<Trip | null>

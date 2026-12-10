@@ -96,7 +96,7 @@ describe('세션 없이는 아무것도 못 본다', () => {
     ]) {
       expect((await anon.call(m, p)).status, `${m} ${p}`).toBe(401)
     }
-    expect((await anon.call('GET', '/api/session')).body).toEqual({ admin: false, member: null })
+    expect((await anon.call('GET', '/api/session')).body).toEqual({ admin: false, members: [] })
   })
   it('서명이 틀린 쿠키는 무시', async () => {
     const admin = await loginAdmin()
@@ -179,7 +179,7 @@ describe('초대 링크', () => {
     expect(r.body).toEqual({ tripId: trip.id, memberId: trip.members[1].id })
     expect((await b.call('GET', '/api/session')).body).toEqual({
       admin: false,
-      member: { tripId: trip.id, memberId: trip.members[1].id, name: '나' },
+      members: [{ tripId: trip.id, memberId: trip.members[1].id, name: '나' }],
     })
     expect((await b.call('GET', `/api/trips/${trip.id}`)).status).toBe(200)
   })
@@ -229,7 +229,7 @@ describe('초대 링크', () => {
     expect(r.setCookie.some((c) => c.startsWith('ts_admin=;') && c.includes('Max-Age=0'))).toBe(true)
     expect((await admin.call('GET', '/api/session')).body).toEqual({
       admin: false,
-      member: { tripId: trip.id, memberId: trip.members[1].id, name: '나' },
+      members: [{ tripId: trip.id, memberId: trip.members[1].id, name: '나' }],
     })
     expect((await admin.call('GET', `/api/trips/${trip.id}/members`)).status).toBe(403)
     // 쿠키를 지우지 않고 버텨도(옛 쿠키를 다시 보내도) DB에서 끊겨 있다
@@ -342,11 +342,12 @@ describe('관리자도 멤버로', () => {
     // 친구에게도 adminMemberId가 보인다 (누가 관리자인지 표시용)
     expect((await b.call('GET', `/api/trips/${trip.id}`)).body.adminMemberId).toBe(full.adminMemberId)
   })
-  it('여행방은 하나만: 이미 있으면 409 (관리자도)', async () => {
+  it('관리자는 여행방을 여러 개 만들 수 있고, 방마다 관리자 본인 멤버가 생긴다', async () => {
     const admin = await loginAdmin()
-    expect((await admin.call('POST', '/api/trips', { name: 'A', adminName: '영범' })).status).toBe(201)
-    expect((await admin.call('POST', '/api/trips', { name: 'B', adminName: '영범' })).status).toBe(409)
-    expect((await admin.call('GET', '/api/trips')).body).toHaveLength(1)
+    const a = (await admin.call('POST', '/api/trips', { name: 'A', adminName: '영범' })).body as Trip
+    const b = (await admin.call('POST', '/api/trips', { name: 'B', adminName: '영범' })).body as Trip
+    expect(a.adminMemberId && b.adminMemberId && a.adminMemberId !== b.adminMemberId).toBe(true)
+    expect(((await admin.call('GET', '/api/trips')).body as Trip[]).map((t) => t.name).sort()).toEqual(['A', 'B'])
   })
   it('다른 방의 관리자 멤버를 결제자로 쓸 수 없다', async () => {
     const admin = await loginAdmin()
@@ -373,7 +374,6 @@ describe('권한', () => {
     const admin = await loginAdmin()
     const { trip, tokens } = await makeTrip(admin)
     const { b } = await join(tokens[0])
-    expect((await b.call('GET', '/api/trips')).status).toBe(403)
     expect((await b.call('POST', '/api/trips', { name: 'x' })).status).toBe(403)
     expect((await b.call('POST', `/api/trips/${trip.id}/members`, { name: '마' })).status).toBe(403)
     expect((await b.call('POST', `/api/trips/${trip.id}/members/${trip.members[1].id}/invite`)).status).toBe(403)
@@ -1075,5 +1075,63 @@ describe('정산 마무리·초기화 (관리자 비밀번호)', () => {
     await admin.call('PUT', `/api/trips/${other.trip.id}/expenses/${o.id}`, o)
     await post(admin, trip, 'reset', TEST_PASSWORD)
     expect((await admin.call('GET', `/api/trips/${other.trip.id}/expenses`)).body).toHaveLength(1)
+  })
+})
+
+describe('여행방 여러 개', () => {
+  it('친구는 초대받은 방만 목록에 보이고, 두 방에 초대받으면 한 브라우저에서 둘 다 들어간다', async () => {
+    const admin = await loginAdmin()
+    const a = await makeTrip(admin, 'A', ['가', '나'])
+    const b = (await admin.call('POST', '/api/trips', { name: 'B' })).body as Trip
+    const c = (await admin.call('POST', '/api/trips', { name: 'C' })).body as Trip
+    const tokB = (await admin.call('POST', `/api/trips/${b.id}/members`, { name: '나' })).body.token
+    void c
+
+    const phone = (await join(a.tokens[1])).b
+    expect(((await phone.call('GET', '/api/trips')).body as Trip[]).map((t) => t.name)).toEqual(['A'])
+    await join(tokB, phone)
+    expect(((await phone.call('GET', '/api/trips')).body as Trip[]).map((t) => t.name).sort()).toEqual(['A', 'B'])
+    expect((await phone.call('GET', `/api/trips/${a.trip.id}`)).status).toBe(200)
+    expect((await phone.call('GET', `/api/trips/${b.id}`)).status).toBe(200)
+    expect((await phone.call('GET', `/api/trips/${c.id}`)).status).toBe(404)
+    const session = (await phone.call('GET', '/api/session')).body
+    expect(session.members.map((x: { tripId: string }) => x.tripId).sort()).toEqual([a.trip.id, b.id].sort())
+  })
+
+  it('방마다 그 방의 멤버로 동작한다 (다른 방 멤버 이름으로 송금 처리 불가)', async () => {
+    const admin = await loginAdmin()
+    const a = await makeTrip(admin, 'A', ['가', '나'])
+    const b = await makeOtherTrip(admin, 'B', ['가', '나'])
+    const phone = (await join(a.tokens[1])).b
+    await join(b.tokens[0], phone)
+    const e = expense(b.trip, { amount: 2000, currency: 'KRW', krwPerJpyE4: undefined, participantIds: b.trip.members.map((m) => m.id) })
+    await admin.call('PUT', `/api/trips/${b.trip.id}/expenses/${e.id}`, e)
+    // B에서 이 폰은 '가'(결제자, 받는 쪽)라 '나'의 송금을 보냈다고 할 수 없다
+    const [ga, na] = b.trip.members.map((m) => m.id)
+    expect((await phone.call('POST', `/api/trips/${b.trip.id}/payments`, { fromId: na, toId: ga, amountKrw: 1000 })).status).toBe(403)
+  })
+
+  it('같은 방 링크를 다시 쓰면(재발급) 그 방 세션만 바뀌고 다른 방 세션은 남는다', async () => {
+    const admin = await loginAdmin()
+    const a = await makeTrip(admin, 'A', ['가', '나'])
+    const b = await makeOtherTrip(admin, 'B', ['가'])
+    const phone = (await join(a.tokens[1])).b
+    await join(b.tokens[0], phone)
+    const again = (await admin.call('POST', `/api/trips/${a.trip.id}/members/${a.trip.members[1].id}/invite`)).body.token
+    expect((await phone.call('GET', `/api/trips/${a.trip.id}`)).status).toBe(404) // 재발급으로 끊김
+    expect((await phone.call('GET', `/api/trips/${b.trip.id}`)).status).toBe(200)
+    await join(again, phone)
+    expect((await phone.call('GET', `/api/trips/${a.trip.id}`)).status).toBe(200)
+    expect((await phone.call('GET', '/api/session')).body.members).toHaveLength(2)
+  })
+
+  it('로그아웃하면 모든 방 세션이 끊긴다', async () => {
+    const admin = await loginAdmin()
+    const a = await makeTrip(admin, 'A', ['가'])
+    const b = await makeOtherTrip(admin, 'B', ['가'])
+    const phone = (await join(a.tokens[0])).b
+    await join(b.tokens[0], phone)
+    await phone.call('POST', '/api/logout')
+    expect((await phone.call('GET', '/api/session')).body).toEqual({ admin: false, members: [] })
   })
 })

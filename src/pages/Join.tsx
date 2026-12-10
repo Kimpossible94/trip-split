@@ -40,7 +40,7 @@ export default function Join() {
       .catch(async (e: Error) => {
         // 이미 이 브라우저에서 입장했다면 그대로 보내 준다
         const s = await api.session().catch(() => null)
-        setState({ kind: 'error', message: e.message, tripId: s?.member?.tripId })
+        setState({ kind: 'error', message: e.message, tripId: s?.members[0]?.tripId })
       })
   }, [token, nav, inApp])
 

@@ -107,7 +107,6 @@ export function memoryDeps() {
     [...members.values()].filter((m) => m.tripId === tripId).sort((a, b) => a.position - b.position)
 
   const repo: Repo = {
-    // 전체 1개 제한은 핸들러(listTrips)가 검사한다. 테스트에서 다른 방 격리를 확인하려고 여기서는 막지 않는다
     async insertTrip(t) {
       trips.set(t.id, { id: t.id, name: t.name, createdAt: ++seq })
     },

@@ -71,21 +71,37 @@ export function routeOf(req: Request): string[] {
 
 interface Auth {
   admin: SessionRecord | null
-  member: SessionRecord | null
+  /** 이 브라우저가 초대 링크로 들어간 방마다 하나씩 (방 하나에 하나) */
+  members: SessionRecord[]
+}
+
+/** 멤버 쿠키에 담는 세션 수 상한 (방 수) */
+export const MAX_MEMBER_SESSIONS = 20
+
+/** 멤버 쿠키 값: 서명된 세션을 쉼표로 이은 것 (이전 형식인 하나짜리도 그대로 읽힌다) */
+function memberCookieIds(secret: string, value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .slice(0, MAX_MEMBER_SESSIONS)
+    .map((v) => verifySession(secret, 'member', v))
+    .filter((id): id is string => !!id && UUID_RE.test(id))
 }
 
 async function authenticate(req: Request, deps: Deps): Promise<Auth> {
   const cookies = parseCookies(req.headers.get('cookie'))
   const now = deps.now()
-  const load = async (kind: SessionKind, name: string) => {
-    const id = verifySession(deps.config.sessionSecret, kind, cookies[name])
+  const getSession = async (kind: SessionKind, id: string | null) => {
     if (!id || !UUID_RE.test(id)) return null
     const s = await deps.repo.getSession(id)
     if (!s || s.kind !== kind || s.revokedAt || s.expiresAt <= now) return null
     return s
   }
-  const [admin, member] = await Promise.all([load('admin', ADMIN_COOKIE), load('member', MEMBER_COOKIE)])
-  return { admin, member }
+  const memberIds = memberCookieIds(deps.config.sessionSecret, cookies[MEMBER_COOKIE])
+  const [admin, ...members] = await Promise.all([
+    getSession('admin', verifySession(deps.config.sessionSecret, 'admin', cookies[ADMIN_COOKIE])),
+    ...memberIds.map((id) => getSession('member', id)),
+  ])
+  return { admin, members: members.filter((x): x is SessionRecord => !!x) }
 }
 
 export async function handle(req: Request, deps: Deps): Promise<Response> {
@@ -122,33 +138,34 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
   if (path === 'session' && m === 'GET') {
     return res.json({
       admin: !!auth.admin,
-      member: auth.member
-        ? { tripId: auth.member.tripId, memberId: auth.member.memberId, name: auth.member.memberName }
-        : null,
+      members: auth.members.map((x) => ({ tripId: x.tripId, memberId: x.memberId, name: x.memberName })),
     })
   }
   if (path === 'logout' && m === 'POST') {
     const now = deps.now()
-    for (const s of [auth.admin, auth.member]) if (s) await deps.repo.revokeSession(s.id, now)
+    for (const s of [auth.admin, ...auth.members]) if (s) await deps.repo.revokeSession(s.id, now)
     res.cookies.push(setCookie(ADMIN_COOKIE, '', 0), setCookie(MEMBER_COOKIE, '', 0))
     return res.json(null, 204)
   }
 
-  if (!auth.admin && !auth.member) return res.fail(401, '로그인이 필요해요')
+  if (!auth.admin && !auth.members.length) return res.fail(401, '로그인이 필요해요')
 
   if (seg[0] !== 'trips') return res.fail(404, NOT_FOUND)
 
-  // ---- /api/trips (관리자)
+  // ---- /api/trips : 관리자는 모든 방, 친구는 초대받아 들어간 방만. 만들기는 관리자만
   if (seg.length === 1) {
+    if (m === 'GET') {
+      const all = await deps.repo.listTrips()
+      if (auth.admin) return res.json(all)
+      const mine = new Set(auth.members.map((x) => x.tripId))
+      return res.json(all.filter((t) => mine.has(t.id)))
+    }
     if (!auth.admin) return res.fail(403, '관리자만 할 수 있어요')
-    if (m === 'GET') return res.json(await deps.repo.listTrips())
     if (m === 'POST') {
       const p = newTripSchema.safeParse(await readJson(req))
       if (!p.success) return res.fail(400, '여행 이름과 내 이름(20자까지)을 확인해 주세요')
-      const exists = () => res.fail(409, '여행방은 하나만 만들 수 있어요')
-      if ((await deps.repo.listTrips()).length > 0) return exists()
       const trip = { id: deps.newId(), name: p.data.name }
-      if ((await deps.repo.insertTrip(trip)) === 'exists') return exists()
+      await deps.repo.insertTrip(trip)
       if (p.data.adminName) await deps.repo.insertMember(trip.id, { id: deps.newId(), name: p.data.adminName }, true)
       return res.json(await deps.repo.getTrip(trip.id), 201)
     }
@@ -158,8 +175,8 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
   // ---- /api/trips/:tripId/... : 관리자이거나 이 방의 멤버여야 한다
   const tripId = seg[1].toLowerCase()
   if (!UUID_RE.test(tripId)) return res.fail(404, NOT_FOUND)
-  const isMember = auth.member?.tripId === tripId
-  if (!auth.admin && !isMember) return res.fail(404, NOT_FOUND) // 다른 방은 존재 여부도 알려주지 않는다
+  const memberSession = auth.members.find((x) => x.tripId === tripId) ?? null
+  if (!auth.admin && !memberSession) return res.fail(404, NOT_FOUND) // 다른 방은 존재 여부도 알려주지 않는다
   const trip = await deps.repo.getTrip(tripId)
   if (!trip) return res.fail(404, NOT_FOUND)
   const adminOnly = () => (auth.admin ? null : res.fail(403, '관리자만 할 수 있어요'))
@@ -176,7 +193,7 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
   }
 
   // ---- 송금 완료 기록
-  if (seg[2] === 'payments') return payments(req, deps, res, trip, seg.slice(3), auth.admin ? null : auth.member!.memberId)
+  if (seg[2] === 'payments') return payments(req, deps, res, trip, seg.slice(3), auth.admin ? null : memberSession!.memberId)
 
   // ---- 마무리한 정산 (관리자 또는 이 방 멤버)
   if (seg[2] === 'archives' && seg.length === 3) {
@@ -358,10 +375,16 @@ async function redeemInvite(req: Request, deps: Deps, res: Res): Promise<Respons
   const used = await deps.repo.consumeInvite(sha256hex(p.data.token), now)
   if (!used) return bad()
 
-  // 이 브라우저의 이전 세션은 끊는다. 관리자 세션도 끊어서 친구 화면에 관리 기능이 남지 않게 한다
+  // 다른 방의 세션은 그대로 두고(여러 방에 초대받을 수 있다), 같은 방의 이전 세션만 끊는다.
+  // 관리자 세션은 끊어서 친구 화면에 관리 기능이 남지 않게 한다
   const cookies = parseCookies(req.headers.get('cookie'))
-  const prev = verifySession(deps.config.sessionSecret, 'member', cookies[MEMBER_COOKIE])
-  if (prev && UUID_RE.test(prev)) await deps.repo.revokeSession(prev, now)
+  const keep: string[] = []
+  for (const sid of memberCookieIds(deps.config.sessionSecret, cookies[MEMBER_COOKIE])) {
+    const old = await deps.repo.getSession(sid)
+    if (!old || old.revokedAt || old.expiresAt <= now) continue
+    if (old.tripId === used.tripId) await deps.repo.revokeSession(sid, now)
+    else keep.push(sid)
+  }
   const prevAdmin = verifySession(deps.config.sessionSecret, 'admin', cookies[ADMIN_COOKIE])
   if (prevAdmin && UUID_RE.test(prevAdmin)) await deps.repo.revokeSession(prevAdmin, now)
   if (cookies[ADMIN_COOKIE] !== undefined) res.cookies.push(setCookie(ADMIN_COOKIE, '', 0))
@@ -373,7 +396,11 @@ async function redeemInvite(req: Request, deps: Deps, res: Res): Promise<Respons
     memberId: used.memberId,
     expiresAt: new Date(now.getTime() + MEMBER_SESSION_MS),
   })
-  res.cookies.push(setCookie(MEMBER_COOKIE, signSession(deps.config.sessionSecret, 'member', id), MEMBER_SESSION_MS))
+  const value = [id, ...keep]
+    .slice(0, MAX_MEMBER_SESSIONS)
+    .map((sid) => signSession(deps.config.sessionSecret, 'member', sid))
+    .join(',')
+  res.cookies.push(setCookie(MEMBER_COOKIE, value, MEMBER_SESSION_MS))
   return res.json({ tripId: used.tripId, memberId: used.memberId })
 }
 

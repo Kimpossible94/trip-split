@@ -55,7 +55,9 @@ export default function TripLayout() {
   const { session, trip, expenses } = data
   // 초대 링크로 들어온 멤버 → 그 멤버, 관리자 로그인 → 이 방의 관리자 본인 멤버 (없으면 보기만)
   const me =
-    session.member?.tripId === trip.id ? session.member.memberId : session.admin ? trip.adminMemberId : null
+    session.members.find((x) => x.tripId === trip.id)?.memberId ?? (session.admin ? trip.adminMemberId : null)
+  // 방이 여러 개일 수 있는 사람(관리자, 두 방 이상 초대받은 친구)은 방 목록으로 돌아갈 수 있다
+  const canSwitch = session.admin || session.members.length > 1
   const showTabs = !onForm
   const ctx: TripCtx = { trip, expenses, session, me, reload }
   const myName = trip.members.find((m) => m.id === me)?.name
@@ -71,6 +73,11 @@ export default function TripLayout() {
       {showTabs && (
         <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur">
           <div className="flex h-12 items-center gap-2 px-4">
+            {canSwitch && (
+              <Link to="/" aria-label="여행방 목록" className="-ml-2 shrink-0 px-2 text-2xl leading-none text-slate-400">
+                ‹
+              </Link>
+            )}
             <h1 className="flex-1 truncate text-base font-semibold">{trip.name}</h1>
             <span className="shrink-0 text-sm text-slate-500">{myName ?? (session.admin ? '관리자' : '')}</span>
           </div>

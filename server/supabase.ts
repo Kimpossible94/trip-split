@@ -109,10 +109,7 @@ function check<T>(r: { data: T; error: PgError }): T {
 export function supabaseRepo(db: SupabaseClient): Repo {
   return {
     async insertTrip(trip) {
-      const r = await db.from('trips').insert({ id: trip.id, name: trip.name })
-      // trips_single unique index: 동시에 두 번 만들어도 하나만 남는다
-      if (r.error?.code === '23505') return 'exists'
-      check(r)
+      check(await db.from('trips').insert({ id: trip.id, name: trip.name }))
     },
     async listTrips() {
       const rows = check(
