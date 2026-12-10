@@ -1,43 +1,30 @@
 import { useRef, useState, type ReactNode } from 'react'
+import { Link, useParams } from 'react-router-dom'
 import { api } from '../api'
 import { Amount, Card, SectionTitle } from '../components/ui'
 import { useLoad } from '../hooks'
 import { formatMoney, formatRate, krwToJpyApprox } from '../lib/money'
 import { memberLedger, referenceRate, settlementState, settlementText, type Transfer } from '../lib/settle'
-import { isCounted, type Payment } from '../lib/types'
+import { isCounted, type Expense, type Payment, type SettlementArchive, type Trip } from '../lib/types'
 import { useTrip } from './tripCtx'
 
 const md = (d: string) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`
 const won = (n: number) => formatMoney(n, 'KRW')
 const signed = (n: number) => `${n > 0 ? '+' : n < 0 ? '−' : ''}${won(Math.abs(n))}`
 const tone = (n: number) => (n > 0 ? 'text-teal-700' : n < 0 ? 'text-rose-600' : 'text-slate-400')
+const closedLabel = (iso: string) =>
+  new Date(iso).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 
+/** 지금 정산 (송금 체크 가능) + 마무리한 정산 목록 */
 export default function Settle() {
   const { trip, expenses, me, session, reload } = useTrip()
   const isAdmin = !!session.admin
-  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '삭제된 멤버'
-  // 엔화 병기용: 가장 최근 엔화 지출의 환율 (정산 자체는 지출마다 저장된 환율로 이미 원화 환산됨)
-  const refRate = referenceRate(expenses)
-  const jpy = (krw: number) => (refRate ? `≈ ${formatMoney(krwToJpyApprox(Math.abs(krw), refRate), 'JPY')}` : '')
 
   // 지출이 바뀌면(새로고침) 송금 기록도 다시 불러온다
   const pays = useLoad(() => api.listPayments(trip.id), [trip.id, expenses])
-  const payments = pays.data ?? []
-  const { balances, remaining, transfers } = settlementState(trip, expenses, payments)
-  const myLeft = me ? (remaining.find((b) => b.memberId === me)?.balanceKrw ?? 0) : null
-  const myTransfers = transfers.filter((t) => t.from === me || t.to === me)
-  const myPayments = payments.filter((p) => p.fromId === me || p.toId === me)
-
-  // 금액이 아직 없는 지출(분석 중·확인 필요)은 정산에서 빠진다
-  const pending = expenses.filter((e) => !isCounted(e))
-  const reviewing = pending.filter((e) => e.scanStatus === 'needs_review').length
-
-  const [open, setOpen] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
+  const archives = useLoad(() => api.listArchives(trip.id), [trip.id])
   const busy = useRef(false)
   const [working, setWorking] = useState(false)
-  /** 본인 송금만 (관리자는 모두) */
-  const may = (memberId: string) => isAdmin || me === memberId
 
   /** 송금 처리 공통: 연타 방지, 끝나면 다시 불러오기. 실패하면(정산이 바뀐 경우 등) 지출도 다시 */
   async function act(fn: () => Promise<unknown>) {
@@ -55,6 +42,119 @@ export default function Settle() {
       pays.reload()
     }
   }
+
+  return (
+    <main className="space-y-5 px-4 pt-4 pb-6">
+      <SettlementBody
+        trip={trip}
+        expenses={expenses}
+        payments={pays.data ?? []}
+        me={me}
+        actions={{
+          // 본인 송금만 (관리자는 모두)
+          may: (memberId) => isAdmin || me === memberId,
+          disabled: working || !pays.data,
+          act,
+        }}
+      />
+
+      {!!archives.data?.length && (
+        <section>
+          <h2 className="mb-2 px-1 text-sm font-semibold text-slate-500">🗂️ 마무리한 정산</h2>
+          <ul className="space-y-2">
+            {archives.data.map((a) => {
+              const { transfers } = settlementState(a.trip, a.expenses, a.payments)
+              return (
+                <li key={a.id}>
+                  <Link
+                    to={`archive/${a.id}`}
+                    className="flex items-center gap-3 rounded-2xl bg-white px-4 py-3.5 shadow-sm ring-1 ring-slate-900/5 active:bg-slate-50"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium">{closedLabel(a.closedAt)} 마무리</p>
+                      <p className="text-xs text-slate-500">
+                        지출 {a.expenses.length}건 · {transfers.length ? `남은 송금 ${transfers.length}건` : '송금 끝'}
+                      </p>
+                    </div>
+                    <span className="text-xl text-slate-300">›</span>
+                  </Link>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      )}
+    </main>
+  )
+}
+
+/** 마무리한 정산 하나 (보기만) */
+export function SettleArchive() {
+  const { trip, me } = useTrip()
+  const { archiveId = '' } = useParams()
+  const archives = useLoad(() => api.listArchives(trip.id), [trip.id])
+  const a: SettlementArchive | undefined = archives.data?.find((x) => x.id === archiveId)
+
+  return (
+    <main className="space-y-5 px-4 pt-4 pb-6">
+      <Link to={`/t/${trip.id}/settle`} className="inline-block text-sm font-medium text-teal-700">
+        ‹ 정산으로
+      </Link>
+      {archives.error ? (
+        <p className="text-sm text-amber-700">{archives.error.message}</p>
+      ) : !archives.data ? (
+        <p className="text-sm text-slate-500">불러오는 중…</p>
+      ) : !a ? (
+        <p className="text-sm text-slate-500">마무리한 정산을 찾을 수 없어요.</p>
+      ) : (
+        <>
+          <p className="rounded-2xl bg-slate-100 p-3.5 text-sm text-slate-600">
+            🗂️ {closedLabel(a.closedAt)}에 마무리한 정산이에요. 그때 기록 그대로 보여주고, 바꿀 수 없어요.
+          </p>
+          <SettlementBody trip={a.trip} expenses={a.expenses} payments={a.payments} me={me} />
+        </>
+      )}
+    </main>
+  )
+}
+
+interface Actions {
+  may: (memberId: string) => boolean
+  disabled: boolean
+  act: (fn: () => Promise<unknown>) => void
+}
+
+/** 정산 결과 화면 본문. actions가 없으면(마무리한 정산) 버튼 없이 보기만 */
+function SettlementBody({
+  trip,
+  expenses,
+  payments,
+  me,
+  actions,
+}: {
+  trip: Trip
+  expenses: Expense[]
+  payments: Payment[]
+  me: string | null
+  actions?: Actions
+}) {
+  const nameOf = (id: string) => trip.members.find((m) => m.id === id)?.name ?? '삭제된 멤버'
+  // 엔화 병기용: 가장 최근 엔화 지출의 환율 (정산 자체는 지출마다 저장된 환율로 이미 원화 환산됨)
+  const refRate = referenceRate(expenses)
+  const jpy = (krw: number) => (refRate ? `≈ ${formatMoney(krwToJpyApprox(Math.abs(krw), refRate), 'JPY')}` : '')
+
+  const { balances, remaining, transfers } = settlementState(trip, expenses, payments)
+  const inTrip = !!me && trip.members.some((m) => m.id === me)
+  const myLeft = inTrip ? (remaining.find((b) => b.memberId === me)?.balanceKrw ?? 0) : null
+  const myTransfers = transfers.filter((t) => t.from === me || t.to === me)
+  const myPayments = payments.filter((p) => p.fromId === me || p.toId === me)
+
+  // 금액이 아직 없는 지출(분석 중·확인 필요)은 정산에서 빠진다
+  const pending = expenses.filter((e) => !isCounted(e))
+  const reviewing = pending.filter((e) => e.scanStatus === 'needs_review').length
+
+  const [open, setOpen] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
 
   async function copy() {
     const text = settlementText(expenses, transfers, nameOf, payments)
@@ -83,12 +183,12 @@ export default function Settle() {
             {refRate && <span className="block text-xs text-slate-500">{jpy(t.amountKrw)}</span>}
           </span>
         </div>
-        {may(t.from) && (
+        {actions?.may(t.from) && (
           <button
             type="button"
-            disabled={working || !pays.data}
+            disabled={actions.disabled}
             className="mt-3 w-full rounded-xl bg-teal-700 py-2.5 text-sm font-semibold text-white active:bg-teal-800 disabled:bg-slate-300"
-            onClick={() => act(() => api.sendPayment(trip.id, { fromId: t.from, toId: t.to, amountKrw: t.amountKrw }))}
+            onClick={() => actions.act(() => api.sendPayment(trip.id, { fromId: t.from, toId: t.to, amountKrw: t.amountKrw }))}
           >
             {t.from === me ? '보냈어요' : `${nameOf(t.from)} 님이 보냈어요`}
           </button>
@@ -116,18 +216,18 @@ export default function Settle() {
             {received ? `받음 ✓${p.receivedAt ? ` ${md(p.receivedAt.slice(0, 10))}` : ''}` : '보냄 · 확인 전'}
           </span>
           <span className="ml-auto flex gap-1.5">
-            {!received && may(p.toId) && (
-              <SmallButton primary disabled={working} onClick={() => act(() => api.receivePayment(trip.id, p.id))}>
+            {!received && actions?.may(p.toId) && (
+              <SmallButton primary disabled={actions.disabled} onClick={() => actions.act(() => api.receivePayment(trip.id, p.id))}>
                 받았어요
               </SmallButton>
             )}
-            {!received && may(p.fromId) && (
-              <SmallButton disabled={working} onClick={() => act(() => api.cancelPayment(trip.id, p.id))}>
+            {!received && actions?.may(p.fromId) && (
+              <SmallButton disabled={actions.disabled} onClick={() => actions.act(() => api.cancelPayment(trip.id, p.id))}>
                 보냄 취소
               </SmallButton>
             )}
-            {received && may(p.toId) && (
-              <SmallButton disabled={working} onClick={() => act(() => api.unreceivePayment(trip.id, p.id))}>
+            {received && actions?.may(p.toId) && (
+              <SmallButton disabled={actions.disabled} onClick={() => actions.act(() => api.unreceivePayment(trip.id, p.id))}>
                 받음 취소
               </SmallButton>
             )}
@@ -138,12 +238,12 @@ export default function Settle() {
   }
 
   return (
-    <main className="space-y-5 px-4 pt-4 pb-10">
+    <>
       {pending.length > 0 && (
         <p className="rounded-2xl bg-amber-50 p-3.5 text-sm text-amber-800">
           {pending.length - reviewing > 0 && `분석 중 ${pending.length - reviewing}건`}
           {pending.length - reviewing > 0 && reviewing > 0 && ', '}
-          {reviewing > 0 && `확인 필요 ${reviewing}건`}은 아직 정산에 반영되지 않았어요.
+          {reviewing > 0 && `확인 필요 ${reviewing}건`}은 {actions ? '아직 ' : ''}정산에 반영되지 않았어요.
         </p>
       )}
 
@@ -199,8 +299,8 @@ export default function Settle() {
           <ul className="space-y-2.5">{transfers.map(transferRow)}</ul>
         )}
         <p className="mt-3 text-xs leading-relaxed text-slate-400">
-          송금 횟수가 가장 적게 되도록 계산했어요. 보낸 사람이 &lsquo;보냈어요&rsquo;를 누르고, 받는 사람이
-          &lsquo;받았어요&rsquo;로 확인해요.
+          송금 횟수가 가장 적게 되도록 계산했어요.
+          {actions && ' 보낸 사람이 ‘보냈어요’를 누르고, 받는 사람이 ‘받았어요’로 확인해요.'}
         </p>
       </Card>
 
@@ -286,7 +386,7 @@ export default function Settle() {
         엔화 지출은 지출 날짜의 환율로 원화로 바꿔 정산해요.
         {refRate && ` 엔화 표시(≈)는 최근 환율 1엔 = ${formatRate(refRate)}원 기준 참고값이에요.`}
       </p>
-    </main>
+    </>
   )
 }
 

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Navigate } from 'react-router-dom'
+import { Link, Navigate } from 'react-router-dom'
 import { api, inviteUrl, type Invite, type MemberStatus } from '../api'
 import { Button, Card, Field, inputCls } from '../components/ui'
 import { useLoad } from '../hooks'
@@ -163,9 +163,139 @@ function ManageAdmin({ reloadTrip }: { reloadTrip: () => void }) {
         )}
       </Card>
 
+      <SettlementAdmin reloadTrip={reloadTrip} />
+
       <button className="w-full py-3 text-sm text-slate-500" onClick={logout}>
         관리자 로그아웃
       </button>
     </main>
+  )
+}
+
+type SettleAction = 'close' | 'reset'
+
+const ACTION_TEXT: Record<SettleAction, { title: string; desc: string; button: string }> = {
+  close: {
+    title: '✅ 정산 마무리',
+    desc: '지금 정산(멤버·지출·송금 기록)을 그대로 저장해요. 저장한 정산은 정산 탭 맨 아래에서 누구나 볼 수 있고, 지금 정산은 그대로 남아요.',
+    button: '저장하기',
+  },
+  reset: {
+    title: '🧹 정산 초기화',
+    desc: '지출·송금 기록·영수증 사진을 모두 지워요. 되돌릴 수 없어요. 여행방·멤버·친구 로그인과 마무리한 정산은 남아요.',
+    button: '모두 지우기',
+  },
+}
+
+/** 관리자 전용: 정산 마무리(저장)·정산 초기화. 둘 다 관리자 비밀번호를 다시 입력해야 한다 */
+function SettlementAdmin({ reloadTrip }: { reloadTrip: () => void }) {
+  const { trip, expenses } = useTrip()
+  const [action, setAction] = useState<SettleAction | null>(null)
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [done, setDone] = useState<SettleAction | null>(null)
+
+  function choose(a: SettleAction | null) {
+    setAction(a)
+    setPassword('')
+    setError('')
+    setDone(null)
+  }
+
+  async function submit() {
+    if (!action || !password || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      if (action === 'close') await api.closeSettlement(trip.id, password)
+      else await api.resetSettlement(trip.id, password)
+      setDone(action)
+      setAction(null)
+      setPassword('')
+      reloadTrip()
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const text = action ? ACTION_TEXT[action] : null
+  return (
+    <Card className="space-y-3">
+      <p className="text-sm font-medium text-slate-600">정산 관리</p>
+      <div className="flex gap-2">
+        <Button
+          variant={action === 'close' ? 'primary' : 'outline'}
+          className="flex-1 px-3 text-sm"
+          onClick={() => choose(action === 'close' ? null : 'close')}
+        >
+          ✅ 정산 마무리
+        </Button>
+        <Button
+          variant={action === 'reset' ? 'dangerSolid' : 'danger'}
+          className="flex-1 px-3 text-sm"
+          onClick={() => choose(action === 'reset' ? null : 'reset')}
+        >
+          🧹 정산 초기화
+        </Button>
+      </div>
+
+      {done && (
+        <p className="rounded-xl bg-teal-50 p-3 text-sm text-teal-800">
+          {done === 'close' ? (
+            <>
+              정산을 저장했어요.{' '}
+              <Link to={`/t/${trip.id}/settle`} className="font-semibold underline">
+                정산 탭
+              </Link>
+              에서 볼 수 있어요.
+            </>
+          ) : (
+            '정산을 초기화했어요. 새 지출부터 다시 시작해요.'
+          )}
+        </p>
+      )}
+
+      {action && text && (
+        <form
+          className="space-y-3 rounded-2xl bg-slate-50 p-4 ring-1 ring-slate-200"
+          onSubmit={(e) => {
+            e.preventDefault()
+            submit()
+          }}
+        >
+          <p className="font-semibold">{text.title}</p>
+          <p className="text-sm leading-relaxed text-slate-600">{text.desc}</p>
+          {action === 'reset' && expenses.length > 0 && (
+            <p className="text-sm font-medium text-red-600">지출 {expenses.length}건이 지워져요. 필요하면 먼저 마무리해 저장하세요.</p>
+          )}
+          <Field label="관리자 비밀번호">
+            <input
+              className={inputCls}
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </Field>
+          {error && <p className="text-sm text-red-600">{error}</p>}
+          <div className="flex gap-2">
+            <Button variant="outline" className="flex-1" onClick={() => choose(null)}>
+              취소
+            </Button>
+            <Button
+              type="submit"
+              variant={action === 'reset' ? 'dangerSolid' : 'primary'}
+              className="flex-1"
+              disabled={!password || busy}
+            >
+              {busy ? '처리 중…' : text.button}
+            </Button>
+          </div>
+        </form>
+      )}
+    </Card>
   )
 }

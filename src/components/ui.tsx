@@ -17,7 +17,7 @@ export function TopBar({ title, left, right }: { title: ReactNode; left?: ReactN
   )
 }
 
-type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'ghost' | 'danger' | 'outline' }
+type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'ghost' | 'danger' | 'dangerSolid' | 'outline' }
 
 export function Button({ variant = 'primary', className = '', ...p }: BtnProps) {
   const v = {
@@ -25,6 +25,7 @@ export function Button({ variant = 'primary', className = '', ...p }: BtnProps) 
     outline: 'border border-slate-300 bg-white text-slate-800 active:bg-slate-100',
     ghost: 'text-teal-700 active:bg-teal-50',
     danger: 'border border-red-200 bg-white text-red-600 active:bg-red-50',
+    dangerSolid: 'bg-red-600 text-white active:bg-red-700 disabled:bg-slate-300',
   }[variant]
   return (
     <button

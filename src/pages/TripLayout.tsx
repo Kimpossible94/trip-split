@@ -61,9 +61,9 @@ export default function TripLayout() {
   const myName = trip.members.find((m) => m.id === me)?.name
   // 관리 탭은 관리자에게만 렌더링한다 (친구 화면에는 관리 메뉴가 아예 없다)
   const tabs = [
-    { to: `/t/${trip.id}`, label: '지출', end: true },
-    { to: `/t/${trip.id}/settle`, label: '정산', end: false },
-    ...(session.admin ? [{ to: `/t/${trip.id}/manage`, label: '관리', end: false }] : []),
+    { to: `/t/${trip.id}`, label: '지출', icon: '🧾', end: true },
+    { to: `/t/${trip.id}/settle`, label: '정산', icon: '💸', end: false },
+    ...(session.admin ? [{ to: `/t/${trip.id}/manage`, label: '관리', icon: '⚙️', end: false }] : []),
   ]
 
   return (
@@ -74,27 +74,43 @@ export default function TripLayout() {
             <h1 className="flex-1 truncate text-base font-semibold">{trip.name}</h1>
             <span className="shrink-0 text-sm text-slate-500">{myName ?? (session.admin ? '관리자' : '')}</span>
           </div>
-          <nav className="flex">
-            {tabs.map((t) => (
-              <NavLink
-                key={t.to}
-                to={t.to}
-                end={t.end}
-                className={({ isActive }) =>
-                  `flex-1 border-b-2 py-2.5 text-center text-sm font-semibold ${
-                    isActive ? 'border-teal-700 text-teal-700' : 'border-transparent text-slate-400'
-                  }`
-                }
-              >
-                {t.label}
-              </NavLink>
-            ))}
-          </nav>
         </header>
       )}
-      <div className="flex-1">
+      {/* 하단 탭바 높이만큼 비워 둔다 */}
+      <div className={`flex-1 ${showTabs ? 'pb-[calc(4.5rem+env(safe-area-inset-bottom))]' : ''}`}>
         <Outlet context={ctx} />
       </div>
+      {showTabs && (
+        // 모바일에서 엄지가 닿는 하단 탭바
+        <nav className="fixed inset-x-0 bottom-0 z-20 mx-auto flex max-w-md border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur">
+          {tabs.map((t) => (
+            <NavLink
+              key={t.to}
+              to={t.to}
+              end={t.end}
+              className={({ isActive }) =>
+                `flex h-16 flex-1 flex-col items-center justify-center gap-0.5 text-xs font-semibold transition ${
+                  isActive ? 'text-teal-700' : 'text-slate-400'
+                }`
+              }
+            >
+              {({ isActive }) => (
+                <>
+                  <span
+                    aria-hidden
+                    className={`flex h-8 w-12 items-center justify-center rounded-full text-xl leading-none transition ${
+                      isActive ? 'bg-teal-50' : 'opacity-50 grayscale'
+                    }`}
+                  >
+                    {t.icon}
+                  </span>
+                  {t.label}
+                </>
+              )}
+            </NavLink>
+          ))}
+        </nav>
+      )}
     </Page>
   )
 }

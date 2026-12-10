@@ -2,7 +2,7 @@
  * 화면이 쓰는 데이터 계층. 모든 읽기·쓰기는 /api를 거친다 (브라우저 → Supabase 직접 접근 없음).
  * 인증은 httpOnly 쿠키라 JS에서 토큰을 다루지 않는다.
  */
-import type { Expense, Member, Payment, Trip } from '../lib/types'
+import type { Expense, Member, Payment, SettlementArchive, Trip } from '../lib/types'
 
 export class ApiError extends Error {
   readonly status: number
@@ -117,7 +117,6 @@ export const api = {
   /** 앱을 열 때 이 방의 밀린 영수증 분석을 깨운다 (기다리지 않는다) */
   kickScans: (tripId: string) => request<{ claimed: number }>('POST', `${t(tripId)}/scans/kick`),
 
-  /** 확인 필요인 지출을 같은 사진으로 다시 분석 */
   listPayments: (tripId: string) => request<Payment[]>('GET', `${t(tripId)}/payments`),
   /** '보냈어요': 화면에 보인 남은 송금 그대로. 그사이 정산이 바뀌었으면 409 */
   sendPayment: (tripId: string, p: { fromId: string; toId: string; amountKrw: number }) =>
@@ -126,6 +125,15 @@ export const api = {
   unreceivePayment: (tripId: string, id: string) => request<void>('POST', `${t(tripId)}/payments/${id}/unreceive`),
   cancelPayment: (tripId: string, id: string) => request<void>('DELETE', `${t(tripId)}/payments/${id}`),
 
+  /** 마무리한 정산 (최근 것부터) */
+  listArchives: (tripId: string) => request<SettlementArchive[]>('GET', `${t(tripId)}/archives`),
+  /** 관리자: 지금 정산을 저장 (관리자 비밀번호 필요) */
+  closeSettlement: (tripId: string, password: string) =>
+    request<SettlementArchive>('POST', `${t(tripId)}/close`, { password }),
+  /** 관리자: 지출·송금 기록·사진을 모두 지운다 (관리자 비밀번호 필요) */
+  resetSettlement: (tripId: string, password: string) => request<{ ok: true }>('POST', `${t(tripId)}/reset`, { password }),
+
+  /** 확인 필요인 지출을 같은 사진으로 다시 분석 */
   rescanExpense: (tripId: string, expenseId: string) =>
     request<void>('POST', `${t(tripId)}/expenses/${id(expenseId)}/rescan`),
 }

@@ -4,7 +4,7 @@ import ExpenseList from './pages/ExpenseList'
 import Home from './pages/Home'
 import Join from './pages/Join'
 import Manage from './pages/Manage'
-import Settle from './pages/Settle'
+import Settle, { SettleArchive } from './pages/Settle'
 import TripLayout from './pages/TripLayout'
 
 export default function App() {
@@ -18,6 +18,7 @@ export default function App() {
           <Route path="new" element={<ExpenseFormRoute />} />
           <Route path="e/:expenseId" element={<ExpenseFormRoute />} />
           <Route path="settle" element={<Settle />} />
+          <Route path="settle/archive/:archiveId" element={<SettleArchive />} />
           <Route path="manage" element={<Manage />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

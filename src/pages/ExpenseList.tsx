@@ -108,7 +108,7 @@ export default function ExpenseList() {
       </main>
       <Link
         to="new"
-        className="fixed bottom-[calc(1.5rem+env(safe-area-inset-bottom))] right-[max(1rem,calc(50vw-14rem+1rem))] z-20 rounded-full bg-teal-700 px-5 py-3.5 font-semibold text-white shadow-lg active:bg-teal-800"
+        className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] right-[max(1rem,calc(50vw-14rem+1rem))] z-20 rounded-full bg-teal-700 px-5 py-3.5 font-semibold text-white shadow-lg active:bg-teal-800"
       >
         + 지출
       </Link>
