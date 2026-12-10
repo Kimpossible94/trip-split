@@ -2,7 +2,7 @@ import { createClient, type SupabaseClient, type SupabaseClientOptions } from '@
 import ws from 'ws'
 import { waitUntil } from '@vercel/functions'
 import type { ReceiptScan } from '../src/lib/receipt.js'
-import type { Member, Payment, ScanStatus, Trip } from '../src/lib/types.js'
+import type { Member, Payment, ScanStatus, SettlementArchive, Trip } from '../src/lib/types.js'
 import { LOCK_MS, MAX_FAILS, MAX_GLOBAL_FAILS, inviteStatus, newToken } from './auth.js'
 import { readServerConfig } from './config.js'
 import type {
@@ -510,6 +510,25 @@ export function supabaseRepo(db: SupabaseClient): Repo {
         await db.from('expenses').delete().eq('trip_id', tripId).eq('id', id).select(EXP_COLS).maybeSingle<ExpenseRow>(),
       )
       return row ? toExpense(row) : null
+    },
+    async resetTrip(tripId) {
+      // 송금 기록·지출 삭제를 DB 함수 하나에서 (송금 기록과 같은 advisory lock): migrations/008_settlement_close.sql
+      const rows = check(await db.rpc('reset_trip_expenses', { p_trip: tripId })) as string[] | null
+      return rows ?? []
+    },
+    async insertArchive(tripId, a) {
+      check(await db.from('settlement_archives').insert({ id: a.id, trip_id: tripId, closed_at: a.closedAt, snapshot: a }))
+    },
+    async listArchives(tripId) {
+      const rows = check(
+        await db
+          .from('settlement_archives')
+          .select('snapshot')
+          .eq('trip_id', tripId)
+          .order('closed_at', { ascending: false })
+          .returns<{ snapshot: SettlementArchive }[]>(),
+      )
+      return (rows ?? []).map((r) => r.snapshot)
     },
   }
 }

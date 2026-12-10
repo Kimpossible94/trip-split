@@ -998,3 +998,82 @@ describe('송금 완료 체크', () => {
     expect((await admin.call('DELETE', `/api/trips/${trip.id}/members/${B}`)).status).toBe(409)
   })
 })
+
+describe('정산 마무리·초기화 (관리자 비밀번호)', () => {
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const phones = []
+    for (const t of tokens) phones.push((await join(t)).b)
+    const [A, B] = trip.members.map((m) => m.id)
+    const path = (await phones[0].call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)).body.path as string
+    const e = expense(trip, { amount: 40000, currency: 'KRW', krwPerJpyE4: undefined, receiptPath: path })
+    await phones[0].call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    await phones[1].call('POST', `/api/trips/${trip.id}/payments`, { fromId: B, toId: A, amountKrw: 10000 })
+    return { admin, trip, phones, e, path }
+  }
+  const post = (b: Browser, trip: Trip, what: 'close' | 'reset', password?: string) =>
+    b.call('POST', `/api/trips/${trip.id}/${what}`, password === undefined ? undefined : { password })
+
+  it('친구는 비밀번호를 알아도 할 수 없고, 관리자도 비밀번호가 틀리면 거절', async () => {
+    const { admin, trip, phones } = await setup()
+    for (const what of ['close', 'reset'] as const) {
+      expect((await post(phones[1], trip, what, TEST_PASSWORD)).status).toBe(403)
+      expect((await post(admin, trip, what, 'wrong')).status).toBe(403)
+      expect((await post(admin, trip, what)).status).toBe(403)
+    }
+    expect((await admin.call('GET', `/api/trips/${trip.id}/expenses`)).body).toHaveLength(1)
+    expect((await admin.call('GET', `/api/trips/${trip.id}/archives`)).body).toEqual([])
+  })
+
+  it('틀린 비밀번호는 로그인과 같은 잠금에 걸린다', async () => {
+    const { admin, trip } = await setup()
+    env.advance(1000) // 로그인 성공 뒤의 실패만 센다
+    for (let i = 0; i < 5; i++) expect((await post(admin, trip, 'reset', 'wrong')).status).toBe(403)
+    expect((await post(admin, trip, 'reset', TEST_PASSWORD)).status).toBe(429)
+    expect((await admin.call('GET', `/api/trips/${trip.id}/expenses`)).body).toHaveLength(1)
+  })
+
+  it('마무리: 그 시점의 멤버·지출·송금 기록을 저장하고 모두 볼 수 있다 (사진 경로는 넣지 않는다)', async () => {
+    const { admin, trip, phones, e } = await setup()
+    const r = await post(admin, trip, 'close', TEST_PASSWORD)
+    expect(r.status).toBe(201)
+    const list = (await phones[2].call('GET', `/api/trips/${trip.id}/archives`)).body
+    expect(list).toHaveLength(1)
+    expect(list[0].trip.members).toHaveLength(4)
+    expect(list[0].expenses).toEqual([expect.objectContaining({ id: e.id, amount: 40000 })])
+    expect(list[0].expenses[0].receiptPath).toBeUndefined()
+    expect(list[0].payments).toEqual([expect.objectContaining({ amountKrw: 10000, status: 'sent' })])
+    // 마무리해도 지금 정산은 그대로
+    expect((await admin.call('GET', `/api/trips/${trip.id}/expenses`)).body).toHaveLength(1)
+  })
+
+  it('정산할 지출이 없으면 마무리하지 않는다', async () => {
+    const admin = await loginAdmin()
+    const { trip } = await makeTrip(admin)
+    expect((await post(admin, trip, 'close', TEST_PASSWORD)).status).toBe(400)
+  })
+
+  it('초기화: 지출·송금 기록·사진을 지우고 방·멤버·마무리한 정산은 남긴다', async () => {
+    const { admin, trip, phones, path } = await setup()
+    await post(admin, trip, 'close', TEST_PASSWORD)
+    expect((await post(admin, trip, 'reset', TEST_PASSWORD)).status).toBe(200)
+    expect((await phones[1].call('GET', `/api/trips/${trip.id}/expenses`)).body).toEqual([])
+    expect((await phones[1].call('GET', `/api/trips/${trip.id}/payments`)).body).toEqual([])
+    expect(env.files.has(path)).toBe(false)
+    expect((await phones[1].call('GET', `/api/trips/${trip.id}`)).body.members).toHaveLength(4)
+    expect((await phones[1].call('GET', `/api/trips/${trip.id}/archives`)).body).toHaveLength(1)
+    // 친구 로그인도 그대로라 바로 다시 쓸 수 있다
+    const e2 = expense(trip, { amount: 1000, currency: 'KRW', krwPerJpyE4: undefined })
+    expect((await phones[1].call('PUT', `/api/trips/${trip.id}/expenses/${e2.id}`, e2)).status).toBe(200)
+  })
+
+  it('다른 방의 데이터는 건드리지 않는다', async () => {
+    const { admin, trip } = await setup()
+    const other = await makeOtherTrip(admin)
+    const o = expense(other.trip, { amount: 500, currency: 'KRW', krwPerJpyE4: undefined })
+    await admin.call('PUT', `/api/trips/${other.trip.id}/expenses/${o.id}`, o)
+    await post(admin, trip, 'reset', TEST_PASSWORD)
+    expect((await admin.call('GET', `/api/trips/${other.trip.id}/expenses`)).body).toHaveLength(1)
+  })
+})

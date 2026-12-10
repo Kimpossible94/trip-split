@@ -1,6 +1,6 @@
 // 테스트용 메모리 구현. Supabase 구현과 같은 규칙(지출·멤버 접근은 tripId 범위)을 따른다.
 import type { ReceiptScan, ScanResult } from '../src/lib/receipt.js'
-import type { Member, Payment } from '../src/lib/types.js'
+import type { Member, Payment, SettlementArchive } from '../src/lib/types.js'
 import { paymentIdsHash } from './payments.js'
 import { inviteStatus, loginLockedUntil, type LoginAttempt, type SessionKind } from './auth.js'
 import type { Deps, ReceiptStore, Repo, ScanError, ScanWrite, StoredExpense } from './ports.js'
@@ -47,6 +47,7 @@ export function memoryDeps() {
   const fileTimes = new Map<string, Date>()
   const fxRates = new Map<string, { krwPerJpyE4: number; rateDate: string }>()
   const payments: (Payment & { tripId: string })[] = []
+  const archives: (SettlementArchive & { tripId: string })[] = []
   const expenses = new Map<string, ExpenseRow>()
   const files = new Map<string, Uint8Array>()
   let seq = 0
@@ -326,6 +327,25 @@ export function memoryDeps() {
       if (!e || e.tripId !== tripId) return null
       expenses.delete(id)
       return strip(e)
+    },
+    async resetTrip(tripId) {
+      for (let i = payments.length - 1; i >= 0; i--) if (payments[i].tripId === tripId) payments.splice(i, 1)
+      const paths: string[] = []
+      for (const e of [...expenses.values()]) {
+        if (e.tripId !== tripId) continue
+        if (e.receiptPath) paths.push(e.receiptPath)
+        expenses.delete(e.id)
+      }
+      return paths
+    },
+    async insertArchive(tripId, a) {
+      archives.push({ ...clone(a), tripId })
+    },
+    async listArchives(tripId) {
+      return archives
+        .filter((a) => a.tripId === tripId)
+        .map(({ tripId: _t, ...a }) => (void _t, clone(a)))
+        .reverse()
     },
   }
 

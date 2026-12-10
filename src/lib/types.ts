@@ -83,3 +83,15 @@ export interface Payment {
   createdAt: string
   receivedAt: string | null
 }
+
+/**
+ * 마무리한 정산 (관리자가 '정산 마무리'를 누른 시점의 스냅샷).
+ * 원본(멤버·지출·송금 기록)을 그대로 두고 화면에서 같은 정산 함수로 다시 계산한다. 영수증 사진·분석 결과는 넣지 않는다
+ */
+export interface SettlementArchive {
+  id: string
+  closedAt: string
+  trip: Trip
+  expenses: Expense[]
+  payments: Payment[]
+}

@@ -1,5 +1,5 @@
 import type { ReceiptScan, ScanFailReason } from '../src/lib/receipt.js'
-import type { Expense, Member, Payment, ScanStatus, Trip } from '../src/lib/types.js'
+import type { Expense, Member, Payment, ScanStatus, SettlementArchive, Trip } from '../src/lib/types.js'
 import type { SessionKind } from './auth.js'
 import type { Scanner } from './scan.js'
 
@@ -157,6 +157,13 @@ export interface Repo {
   requeueScan(tripId: string, expenseId: string, now: Date): Promise<boolean>
   /** 지운 지출을 반환, 이 방에 없으면 null */
   deleteExpense(tripId: string, expenseId: string): Promise<StoredExpense | null>
+
+  /** 정산 초기화: 이 방의 송금 기록과 지출을 모두 지우고(한 트랜잭션), 지운 지출의 사진 경로를 돌려준다. 방·멤버는 그대로 */
+  resetTrip(tripId: string): Promise<string[]>
+  /** 마무리한 정산 저장 */
+  insertArchive(tripId: string, a: SettlementArchive): Promise<void>
+  /** 마무리한 정산 (최근 것부터) */
+  listArchives(tripId: string): Promise<SettlementArchive[]>
 }
 
 export interface ReceiptStore {

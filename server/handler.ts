@@ -1,5 +1,5 @@
 import { expenseShares } from '../src/lib/split.js'
-import { isCounted, type Expense, type Trip } from '../src/lib/types.js'
+import { isCounted, type Expense, type SettlementArchive, type Trip } from '../src/lib/types.js'
 import {
   ADMIN_COOKIE,
   ADMIN_SESSION_MS,
@@ -178,6 +178,36 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
   // ---- 송금 완료 기록
   if (seg[2] === 'payments') return payments(req, deps, res, trip, seg.slice(3), auth.admin ? null : auth.member!.memberId)
 
+  // ---- 마무리한 정산 (관리자 또는 이 방 멤버)
+  if (seg[2] === 'archives' && seg.length === 3) {
+    if (m !== 'GET') return res.fail(405, 'method not allowed')
+    return res.json(await deps.repo.listArchives(tripId))
+  }
+
+  // ---- POST /api/trips/:tripId/close · reset : 정산 마무리(저장) · 정산 초기화. 관리자 + 관리자 비밀번호
+  if ((seg[2] === 'close' || seg[2] === 'reset') && seg.length === 3) {
+    if (m !== 'POST') return res.fail(405, 'method not allowed')
+    const deny = adminOnly() ?? (await confirmAdminPassword(req, deps, res, 403))
+    if (deny) return deny
+    if (seg[2] === 'close') {
+      const expenses = await deps.repo.listExpenses(tripId)
+      if (!expenses.some(isCounted)) return res.fail(400, '정산할 지출이 없어요')
+      const archive: SettlementArchive = {
+        id: deps.newId(),
+        closedAt: deps.now().toISOString(),
+        trip,
+        expenses: expenses.map(archivedExpense),
+        payments: await deps.repo.listPayments(tripId),
+      }
+      await deps.repo.insertArchive(tripId, archive)
+      return res.json(archive, 201)
+    }
+    // 초기화: 송금 기록·지출을 지우고(방·멤버·마무리한 정산은 그대로) 그 지출의 사진도 지운다
+    const paths = await deps.repo.resetTrip(tripId)
+    if (paths.length) await deps.receipts.remove(paths).catch((e) => console.error(e))
+    return res.json({ ok: true })
+  }
+
   // ---- POST /api/trips/:tripId/scans/kick : 앱을 열 때 이 방의 밀린 분석 1~2건을 깨운다
   if (seg[2] === 'scans' && seg[3] === 'kick' && seg.length === 4) {
     if (m !== 'POST') return res.fail(405, 'method not allowed')
@@ -270,22 +300,51 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
   return res.fail(404, NOT_FOUND)
 }
 
-async function adminLogin(req: Request, deps: Deps, res: Res): Promise<Response> {
+/**
+ * 관리자 비밀번호 확인 (로그인, 정산 마무리·초기화). 로그인과 같은 잠금(IP별·전체 실패 횟수)을 쓴다.
+ * 맞으면 null, 아니면 보낼 응답
+ */
+async function confirmAdminPassword(req: Request, deps: Deps, res: Res, failStatus: number): Promise<Response | null> {
   const now = deps.now()
   // 잠금 판정 + 시도 기록(일단 실패로)을 한 번에. 동시에 여러 번 틀려도 한도를 넘지 못한다
   const gate = await deps.repo.beginLogin(clientIp(req.headers), now)
   if ('lockedUntil' in gate) {
     const minutes = Math.ceil((gate.lockedUntil.getTime() - now.getTime()) / 60_000)
-    return res.fail(429, `로그인을 너무 많이 틀렸어요. ${minutes}분 뒤에 다시 시도해 주세요`, { retryAfterMinutes: minutes })
+    return res.fail(429, `비밀번호를 너무 많이 틀렸어요. ${minutes}분 뒤에 다시 시도해 주세요`, { retryAfterMinutes: minutes })
   }
   const p = loginSchema.safeParse(await readJson(req))
   const ok = p.success && passwordMatches(p.data.password, deps.config.adminPassword)
-  if (!ok) return res.fail(401, '비밀번호가 맞지 않아요')
+  if (!ok) return res.fail(failStatus, '비밀번호가 맞지 않아요')
   await deps.repo.markLoginOk(gate.attemptId)
+  return null
+}
+
+async function adminLogin(req: Request, deps: Deps, res: Res): Promise<Response> {
+  const denied = await confirmAdminPassword(req, deps, res, 401)
+  if (denied) return denied
+  const now = deps.now()
   const id = deps.newId()
   await deps.repo.insertSession({ id, kind: 'admin', memberId: null, expiresAt: new Date(now.getTime() + ADMIN_SESSION_MS) })
   res.cookies.push(setCookie(ADMIN_COOKIE, signSession(deps.config.sessionSecret, 'admin', id), ADMIN_SESSION_MS))
   return res.json({ admin: true })
+}
+
+/** 마무리한 정산에 넣는 지출: 사진 경로·분석 결과·내부 값은 빼고 정산에 쓰는 값만 */
+function archivedExpense(e: StoredExpense): Expense {
+  return {
+    id: e.id,
+    payerId: e.payerId,
+    store: e.store,
+    date: e.date,
+    amount: e.amount,
+    currency: e.currency,
+    ...(e.krwPerJpyE4 ? { krwPerJpyE4: e.krwPerJpyE4 } : {}),
+    ...(e.rateManual ? { rateManual: true } : {}),
+    participantIds: e.participantIds,
+    split: e.split,
+    scanStatus: e.scanStatus,
+    createdAt: e.createdAt,
+  }
 }
 
 async function redeemInvite(req: Request, deps: Deps, res: Res): Promise<Response> {
