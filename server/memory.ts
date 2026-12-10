@@ -337,6 +337,19 @@ export function memoryDeps() {
       }
       return paths
     },
+    async deleteTrip(tripId) {
+      if (!trips.has(tripId)) return null
+      const paths = await repo.resetTrip(tripId)
+      for (let i = archives.length - 1; i >= 0; i--) if (archives[i].tripId === tripId) archives.splice(i, 1)
+      for (const m of tripMembers(tripId)) {
+        for (const [k, v] of invites) if (v.memberId === m.id) invites.delete(k)
+        for (const [k, v] of sessions) if (v.memberId === m.id) sessions.delete(k)
+        members.delete(m.id)
+      }
+      for (const k of [...scanUsage.keys()]) if (k.startsWith(tripId)) scanUsage.delete(k)
+      trips.delete(tripId)
+      return paths
+    },
     async insertArchive(tripId, a) {
       archives.push({ ...clone(a), tripId })
     },

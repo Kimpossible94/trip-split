@@ -183,6 +183,22 @@ async function route(req: Request, deps: Deps, res: Res): Promise<Response> {
 
   if (seg.length === 2) {
     if (m === 'GET') return res.json(trip)
+    // 여행방 삭제: 관리자 + 관리자 비밀번호. 지출·송금 기록·멤버·마무리한 정산·사진까지 모두
+    if (m === 'DELETE') {
+      const deny = adminOnly() ?? (await confirmAdminPassword(req, deps, res, 403))
+      if (deny) return deny
+      const paths = await deps.repo.deleteTrip(tripId)
+      if (!paths) return res.fail(404, NOT_FOUND)
+      // 지출에 붙은 사진 + 아직 지출에 안 붙은 사진까지 이 방 폴더 전부
+      const all = new Set(paths)
+      try {
+        for (const f of await deps.receipts.list(tripId)) all.add(f.path)
+        if (all.size) await deps.receipts.remove([...all])
+      } catch (e) {
+        console.error(e) // 남은 사진은 방이 없어 볼 수 없다. 실패해도 방 삭제는 끝난 것으로
+      }
+      return res.json(null, 204)
+    }
     return res.fail(405, 'method not allowed')
   }
 

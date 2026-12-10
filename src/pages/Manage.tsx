@@ -172,7 +172,7 @@ function ManageAdmin({ reloadTrip }: { reloadTrip: () => void }) {
   )
 }
 
-type SettleAction = 'close' | 'reset'
+type SettleAction = 'close' | 'reset' | 'delete'
 
 const ACTION_TEXT: Record<SettleAction, { title: string; desc: string; button: string }> = {
   close: {
@@ -184,6 +184,11 @@ const ACTION_TEXT: Record<SettleAction, { title: string; desc: string; button: s
     title: '🧹 정산 초기화',
     desc: '지출·송금 기록·영수증 사진을 모두 지워요. 되돌릴 수 없어요. 여행방·멤버·친구 로그인과 마무리한 정산은 남아요.',
     button: '모두 지우기',
+  },
+  delete: {
+    title: '🗑️ 여행방 삭제',
+    desc: '이 여행방을 통째로 지워요. 지출·송금 기록·마무리한 정산·영수증 사진·멤버가 모두 사라지고, 친구들도 더 이상 들어올 수 없어요. 되돌릴 수 없어요.',
+    button: '방 삭제',
   },
 }
 
@@ -208,6 +213,11 @@ function SettlementAdmin({ reloadTrip }: { reloadTrip: () => void }) {
     setBusy(true)
     setError('')
     try {
+      if (action === 'delete') {
+        await api.deleteTrip(trip.id, password)
+        location.replace('/') // 방 목록으로
+        return
+      }
       if (action === 'close') await api.closeSettlement(trip.id, password)
       else await api.resetSettlement(trip.id, password)
       setDone(action)
@@ -224,7 +234,7 @@ function SettlementAdmin({ reloadTrip }: { reloadTrip: () => void }) {
   const text = action ? ACTION_TEXT[action] : null
   return (
     <Card className="space-y-3">
-      <p className="text-sm font-medium text-slate-600">정산 관리</p>
+      <p className="text-sm font-medium text-slate-600">정산·여행방 관리</p>
       <div className="flex gap-2">
         <Button
           variant={action === 'close' ? 'primary' : 'outline'}
@@ -241,6 +251,15 @@ function SettlementAdmin({ reloadTrip }: { reloadTrip: () => void }) {
           🧹 정산 초기화
         </Button>
       </div>
+      <button
+        type="button"
+        className={`w-full rounded-xl py-2.5 text-sm font-medium ${
+          action === 'delete' ? 'bg-red-50 text-red-700' : 'text-red-500 active:bg-red-50'
+        }`}
+        onClick={() => choose(action === 'delete' ? null : 'delete')}
+      >
+        🗑️ 여행방 삭제
+      </button>
 
       {done && (
         <p className="rounded-xl bg-teal-50 p-3 text-sm text-teal-800">
@@ -268,6 +287,9 @@ function SettlementAdmin({ reloadTrip }: { reloadTrip: () => void }) {
         >
           <p className="font-semibold">{text.title}</p>
           <p className="text-sm leading-relaxed text-slate-600">{text.desc}</p>
+          {action === 'delete' && (
+            <p className="text-sm font-medium text-red-600">‘{trip.name}’ 방이 삭제돼요.</p>
+          )}
           {action === 'reset' && expenses.length > 0 && (
             <p className="text-sm font-medium text-red-600">지출 {expenses.length}건이 지워져요. 필요하면 먼저 마무리해 저장하세요.</p>
           )}
@@ -287,7 +309,7 @@ function SettlementAdmin({ reloadTrip }: { reloadTrip: () => void }) {
             </Button>
             <Button
               type="submit"
-              variant={action === 'reset' ? 'dangerSolid' : 'primary'}
+              variant={action === 'close' ? 'primary' : 'dangerSolid'}
               className="flex-1"
               disabled={!password || busy}
             >

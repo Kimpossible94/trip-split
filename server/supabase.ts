@@ -513,6 +513,10 @@ export function supabaseRepo(db: SupabaseClient): Repo {
       const rows = check(await db.rpc('reset_trip_expenses', { p_trip: tripId })) as string[] | null
       return rows ?? []
     },
+    async deleteTrip(tripId) {
+      // 송금 기록 → 지출 → 방 순서로 한 트랜잭션에서: migrations/010_delete_trip.sql
+      return check(await db.rpc('delete_trip', { p_trip: tripId })) as string[] | null
+    },
     async insertArchive(tripId, a) {
       check(await db.from('settlement_archives').insert({ id: a.id, trip_id: tripId, closed_at: a.closedAt, snapshot: a }))
     },

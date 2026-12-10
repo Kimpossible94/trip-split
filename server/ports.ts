@@ -159,6 +159,11 @@ export interface Repo {
 
   /** 정산 초기화: 이 방의 송금 기록과 지출을 모두 지우고(한 트랜잭션), 지운 지출의 사진 경로를 돌려준다. 방·멤버는 그대로 */
   resetTrip(tripId: string): Promise<string[]>
+  /**
+   * 여행방 삭제: 송금 기록·지출·멤버·초대·세션·마무리한 정산까지 한 트랜잭션에서 (DB 함수 delete_trip).
+   * 지운 지출의 사진 경로를 돌려준다. 방이 없으면 null
+   */
+  deleteTrip(tripId: string): Promise<string[] | null>
   /** 마무리한 정산 저장 */
   insertArchive(tripId: string, a: SettlementArchive): Promise<void>
   /** 마무리한 정산 (최근 것부터) */

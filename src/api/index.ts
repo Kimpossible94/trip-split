@@ -128,6 +128,8 @@ export const api = {
   unreceivePayment: (tripId: string, id: string) => request<void>('POST', `${t(tripId)}/payments/${id}/unreceive`),
   cancelPayment: (tripId: string, id: string) => request<void>('DELETE', `${t(tripId)}/payments/${id}`),
 
+  /** 관리자: 여행방 삭제 (지출·송금 기록·마무리한 정산·사진까지. 관리자 비밀번호 필요) */
+  deleteTrip: (tripId: string, password: string) => request<void>('DELETE', t(tripId), { password }),
   /** 마무리한 정산 (최근 것부터) */
   listArchives: (tripId: string) => request<SettlementArchive[]>('GET', `${t(tripId)}/archives`),
   /** 관리자: 지금 정산을 저장 (관리자 비밀번호 필요) */

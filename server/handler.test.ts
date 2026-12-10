@@ -1135,3 +1135,52 @@ describe('여행방 여러 개', () => {
     expect((await phone.call('GET', '/api/session')).body).toEqual({ admin: false, members: [] })
   })
 })
+
+describe('여행방 삭제 (관리자 비밀번호)', () => {
+  async function setup() {
+    const admin = await loginAdmin()
+    const { trip, tokens } = await makeTrip(admin)
+    const phones = []
+    for (const t of tokens) phones.push((await join(t)).b)
+    const [A, B] = trip.members.map((m) => m.id)
+    const kept = (await phones[0].call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)).body.path as string
+    const orphan = (await phones[0].call('POST', `/api/trips/${trip.id}/receipts`, JPEG, jpegHeaders)).body.path as string
+    const e = expense(trip, { amount: 40000, currency: 'KRW', krwPerJpyE4: undefined, receiptPath: kept })
+    await phones[0].call('PUT', `/api/trips/${trip.id}/expenses/${e.id}`, e)
+    await phones[1].call('POST', `/api/trips/${trip.id}/payments`, { fromId: B, toId: A, amountKrw: 10000 })
+    await admin.call('POST', `/api/trips/${trip.id}/close`, { password: TEST_PASSWORD })
+    return { admin, trip, phones, kept, orphan }
+  }
+  const del = (b: Browser, trip: Trip, password?: string) =>
+    b.call('DELETE', `/api/trips/${trip.id}`, password === undefined ? undefined : { password })
+
+  it('친구는 못 하고, 관리자도 비밀번호가 틀리면 거절', async () => {
+    const { admin, trip, phones } = await setup()
+    expect((await del(phones[0], trip, TEST_PASSWORD)).status).toBe(403)
+    expect((await del(admin, trip, 'wrong')).status).toBe(403)
+    expect((await del(admin, trip)).status).toBe(403)
+    expect((await admin.call('GET', `/api/trips/${trip.id}`)).status).toBe(200)
+  })
+
+  it('방·지출·송금 기록·마무리한 정산·사진(지출에 안 붙은 것까지)을 모두 지우고 친구는 더 못 들어간다', async () => {
+    const { admin, trip, phones, kept, orphan } = await setup()
+    expect((await del(admin, trip, TEST_PASSWORD)).status).toBe(204)
+    expect((await admin.call('GET', '/api/trips')).body).toEqual([])
+    expect((await admin.call('GET', `/api/trips/${trip.id}`)).status).toBe(404)
+    expect(env.files.has(kept)).toBe(false)
+    expect(env.files.has(orphan)).toBe(false)
+    expect((await phones[1].call('GET', `/api/trips/${trip.id}/expenses`)).status).toBe(401)
+    expect((await phones[1].call('GET', '/api/session')).body).toEqual({ admin: false, members: [] })
+    expect((await del(admin, trip, TEST_PASSWORD)).status).toBe(404)
+  })
+
+  it('다른 방은 그대로', async () => {
+    const { admin, trip } = await setup()
+    const other = await makeOtherTrip(admin)
+    const o = expense(other.trip, { amount: 500, currency: 'KRW', krwPerJpyE4: undefined })
+    await admin.call('PUT', `/api/trips/${other.trip.id}/expenses/${o.id}`, o)
+    await del(admin, trip, TEST_PASSWORD)
+    expect((await admin.call('GET', `/api/trips/${other.trip.id}/expenses`)).body).toHaveLength(1)
+    expect((await admin.call('GET', '/api/trips')).body).toHaveLength(1)
+  })
+})
