@@ -701,6 +701,29 @@ describe('영수증 비동기 분석', () => {
     expect((await cron()).body).toEqual({ claimed: 1 })
   })
 
+  it('오래 걸린 첫 분석이 잠금이 풀린 뒤에 끝나면, 다시 가져간 분석의 결과만 남는다 (늦은 결과는 버림)', async () => {
+    const { trip, b } = await setup()
+    let releaseSlow!: () => void
+    const slowGate = new Promise<void>((r) => (releaseSlow = r))
+    let calls = 0
+    env.deps.scanner = async () => {
+      calls++
+      if (calls === 1) {
+        await slowGate // 첫 분석: 아주 오래 걸림
+        return { ok: true, scan: { ...scan, store: '늦은 결과', total: 9999 } }
+      }
+      return { ok: true, scan }
+    }
+    const { e } = await photoOnly(trip, b)
+    expect((await cron()).body).toEqual({ claimed: 0 }) // 첫 분석이 아직 잡고 있음
+    env.advance(LEASE_MS + 1)
+    expect((await cron()).body).toEqual({ claimed: 1 }) // 잠금이 풀려 다시 가져감
+    releaseSlow()
+    await env.flush()
+    expect(calls).toBe(2)
+    expect(await get(b, trip, e.id)).toMatchObject({ store: scan.store, amount: scan.total, scanStatus: 'done' })
+  })
+
   it('cron 엔드포인트: 비밀 헤더가 맞아야 하고, 한 번에 3건까지', async () => {
     const { trip, b } = await setup()
     env.deps.scanner = null
