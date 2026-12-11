@@ -24,6 +24,9 @@ export default function ExpenseFormRoute() {
 }
 
 type ItemDraft = Omit<ExpenseItem, 'amount'> & { amount: string }
+type Photo = { path: string; url: string }
+/** 새 지출에서 한 번에 올릴 수 있는 사진 수 (2장 이상이면 사진마다 지출 하나) */
+const MAX_PHOTOS = 5
 const toDraft = (items: ExpenseItem[]): ItemDraft[] => items.map((i) => ({ ...i, amount: String(i.amount) }))
 
 /** 자동 환율 안내 문구 */
@@ -64,8 +67,14 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         ? toDraft(scanToDraft(initial.scanResult, initial.participantIds, newId).items)
         : [],
   )
-  const [receiptPath, setReceiptPath] = useState(initial?.receiptPath)
-  const [receiptUrl, setReceiptUrl] = useState(initial?.receiptUrl)
+  /** 새 지출이면 최대 5장, 수정이면 1장 (새 사진을 고르면 바꾼다) */
+  const [photos, setPhotos] = useState<Photo[]>(() =>
+    initial?.receiptPath ? [{ path: initial.receiptPath, url: initial.receiptUrl ?? '' }] : [],
+  )
+  const receiptPath = photos[0]?.path
+  const receiptUrl = photos[0]?.url
+  /** 사진 여러 장: 결제자·함께한 사람만 고르고 사진마다 지출을 만든다 (금액·가게명·날짜는 자동 분석) */
+  const batch = !initial && photos.length > 1
   const [upload, setUpload] = useState<'idle' | 'uploading' | 'done' | 'failed'>('idle')
   const [uploadMsg, setUploadMsg] = useState('')
   /** 연타 방지: state 반영 전 두 번째 탭도 막는다 */
@@ -76,26 +85,57 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   const galleryRef = useRef<HTMLInputElement>(null)
 
   /** 사진은 줄여서 올리기만 한다. 금액·가게명·품목은 저장한 뒤 서버가 자동으로 읽는다 */
-  async function onFile(file: File | undefined) {
-    if (!file || busy.current) return
+  async function onFiles(list: FileList | null) {
+    const picked = [...(list ?? [])]
+    if (!picked.length || busy.current) return
+    // 수정: 한 장만 (바꾸기). 새 지출: 남은 자리만큼
+    const room = initial ? 1 : MAX_PHOTOS - photos.length
+    const files = picked.slice(0, Math.max(room, 0))
+    if (!files.length) return
     busy.current = true
     setUpload('uploading')
     setUploadMsg('')
+    const added: Photo[] = []
+    let failed = ''
     try {
-      const jpeg = await resizeToJpeg(file).catch(() => {
-        throw new Error('사진을 열지 못했어요. 다른 사진을 골라 주세요.')
-      })
-      const r = await api.uploadReceipt(trip.id, jpeg)
-      setReceiptPath(r.path)
-      setReceiptUrl(r.url)
-      setUpload('done')
-      setUploadMsg('사진을 올렸어요. 저장하면 금액·가게명·품목을 자동으로 읽어요. 금액을 알면 직접 넣어도 돼요.')
-    } catch (e) {
-      setUpload('failed')
-      setUploadMsg(`사진을 올리지 못했어요: ${(e as Error).message}`)
+      for (let i = 0; i < files.length; i++) {
+        setUploadMsg(files.length > 1 ? `사진을 올리는 중… ${i + 1}/${files.length}` : '')
+        try {
+          const jpeg = await resizeToJpeg(files[i]).catch(() => {
+            throw new Error('사진을 열지 못했어요. 다른 사진을 골라 주세요.')
+          })
+          const r = await api.uploadReceipt(trip.id, jpeg)
+          added.push({ path: r.path, url: r.url })
+          setPhotos((cur) => (initial ? [{ path: r.path, url: r.url }] : [...cur, { path: r.path, url: r.url }]))
+        } catch (e) {
+          failed = (e as Error).message
+        }
+      }
     } finally {
       busy.current = false
     }
+    const cut =
+      picked.length > files.length ? ` 한 번에 ${MAX_PHOTOS}장까지라 ${picked.length - files.length}장은 빠졌어요.` : ''
+    if (failed && !added.length) {
+      setUpload('failed')
+      setUploadMsg(`사진을 올리지 못했어요: ${failed}${cut}`)
+      return
+    }
+    setUpload(failed ? 'failed' : 'done')
+    const total = initial ? 1 : photos.length + added.length
+    setUploadMsg(
+      (failed ? `${files.length - added.length}장은 올리지 못했어요 (${failed}). ` : '') +
+        (total > 1
+          ? `사진 ${total}장을 올렸어요. 저장하면 사진마다 지출이 하나씩 생기고, 금액·가게명·날짜를 자동으로 읽어요.`
+          : '사진을 올렸어요. 저장하면 금액·가게명·품목을 자동으로 읽어요. 금액을 알면 직접 넣어도 돼요.') +
+        cut,
+    )
+  }
+
+  function removePhoto(path: string) {
+    setPhotos((cur) => cur.filter((p) => p.path !== path))
+    setUploadMsg('')
+    setUpload('idle')
   }
 
   /** 확인 필요 → 같은 사진으로 다시 분석 (결과는 목록에서) */
@@ -161,7 +201,9 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   const itemSum = itemNs.reduce((a, b) => a + (Number.isNaN(b) ? 0 : b), 0)
   let error: string | null = null
   if (!payerId) error = '먼저 멤버를 초대해 주세요'
-  else if (Number.isNaN(amountN) && !photoOnly) error = '금액을 입력하거나 영수증 사진을 올려 주세요'
+  else if (batch) {
+    if (participants.length === 0) error = '참여자를 1명 이상 골라 주세요'
+  } else if (Number.isNaN(amountN) && !photoOnly) error = '금액을 입력하거나 영수증 사진을 올려 주세요'
   else if (currency === 'JPY' && !rateE4 && !photoOnly) error = '환율을 입력해 주세요 (예: 9.12)'
   else if (photoOnly && mode === 'items') error = '품목별로 나누려면 금액이 필요해요'
   else if (participants.length === 0) error = '참여자를 1명 이상 골라 주세요'
@@ -173,7 +215,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
 
   let draft: Expense | null = null
   let shares: Shares = {}
-  if (!error) {
+  if (!error && !batch) {
     draft = {
       id: initial?.id ?? newId(),
       payerId,
@@ -186,7 +228,14 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
       participantIds: participants,
       split:
         mode === 'items'
-          ? { kind: 'items', items: items.map((i, k) => ({ ...i, name: i.name.trim(), amount: itemNs[k] })) }
+          ? {
+              kind: 'items',
+              items: items.map((i, k) => ({
+                ...i,
+                name: i.name.trim(),
+                amount: itemNs[k],
+              })),
+            }
           : { kind: 'equal' },
       receiptPath,
       scanStatus: initial?.scanStatus ?? 'none',
@@ -202,7 +251,43 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
     }
   }
 
+  /** 사진 여러 장: 사진마다 '사진만' 지출을 만든다. 중간에 실패하면 저장된 사진은 목록에서 빼고 남은 것만 다시 저장할 수 있게 */
+  async function saveBatch() {
+    if (error) return
+    setSaving(true)
+    let left = photos
+    try {
+      for (const p of photos) {
+        await api.saveExpense(trip.id, {
+          id: newId(),
+          payerId,
+          store: '',
+          date,
+          amount: null,
+          currency,
+          participantIds: participants,
+          split: { kind: 'equal' },
+          receiptPath: p.path,
+          scanStatus: 'none',
+          createdAt: new Date().toISOString(),
+        })
+        left = left.filter((x) => x.path !== p.path)
+      }
+      reload()
+      nav(`/t/${trip.id}`)
+    } catch (e) {
+      setPhotos(left)
+      reload()
+      alert(
+        `${photos.length - left.length}건은 저장했고, 나머지 ${left.length}장은 저장하지 못했어요: ${(e as Error).message}`,
+      )
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function save() {
+    if (batch) return saveBatch()
     if (!draft) return
     setSaving(true)
     try {
@@ -228,6 +313,8 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
   }
 
   const diff = Number.isNaN(amountN) ? 0 : amountN - itemSum
+  /** 새 지출에서 5장을 다 채웠으면 더 못 고른다 (수정은 바꾸기라 항상 가능) */
+  const full = !initial && photos.length >= MAX_PHOTOS
 
   return (
     <>
@@ -247,7 +334,7 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
             <Button
               variant="outline"
               className="flex-1"
-              disabled={upload === 'uploading'}
+              disabled={upload === 'uploading' || full}
               onClick={() => cameraRef.current?.click()}
             >
               📷 촬영
@@ -255,31 +342,96 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
             <Button
               variant="outline"
               className="flex-1"
-              disabled={upload === 'uploading'}
+              disabled={upload === 'uploading' || full}
               onClick={() => galleryRef.current?.click()}
             >
               🖼 갤러리
             </Button>
           </div>
+          {!initial && !uploadMsg && (
+            <p className="text-xs text-slate-500">
+              {full
+                ? `한 번에 ${MAX_PHOTOS}장까지예요.`
+                : `영수증 여러 장은 갤러리에서 ${MAX_PHOTOS}장까지 한 번에 골라요. 사진마다 지출이 하나씩 생겨요.`}
+            </p>
+          )}
           <input
             ref={cameraRef}
             type="file"
             accept="image/*"
             capture="environment"
             hidden
-            onChange={(e) => onFile(e.target.files?.[0])}
+            onChange={(e) => {
+              onFiles(e.target.files)
+              e.target.value = '' // 같은 사진을 다시 골라도 onChange가 오게
+            }}
           />
-          <input ref={galleryRef} type="file" accept="image/*" hidden onChange={(e) => onFile(e.target.files?.[0])} />
-          {receiptUrl && (
-            <a href={receiptUrl} target="_blank" rel="noreferrer" className="block">
-              <img src={receiptUrl} alt="영수증" className="max-h-56 w-full rounded-2xl bg-slate-100 object-contain" />
-            </a>
+          <input
+            ref={galleryRef}
+            type="file"
+            accept="image/*"
+            multiple={!initial}
+            hidden
+            onChange={(e) => {
+              onFiles(e.target.files)
+              e.target.value = ''
+            }}
+          />
+          {photos.length > 1 ? (
+            <ul className="grid grid-cols-3 gap-2">
+              {photos.map((p, i) => (
+                <li key={p.path} className="relative">
+                  <img
+                    src={p.url}
+                    alt={`영수증 ${i + 1}`}
+                    className="aspect-[3/4] w-full rounded-xl bg-slate-100 object-cover"
+                  />
+                  <span className="absolute left-1.5 top-1.5 rounded-full bg-black/55 px-1.5 text-xs font-semibold text-white">
+                    {i + 1}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`${i + 1}번 사진 빼기`}
+                    className="absolute right-1 top-1 h-7 w-7 rounded-full bg-black/55 text-sm text-white"
+                    onClick={() => removePhoto(p.path)}
+                  >
+                    ✕
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            receiptUrl && (
+              <div className="relative">
+                <a href={receiptUrl} target="_blank" rel="noreferrer" className="block">
+                  <img
+                    src={receiptUrl}
+                    alt="영수증"
+                    className="max-h-56 w-full rounded-2xl bg-slate-100 object-contain"
+                  />
+                </a>
+                {!initial && (
+                  <button
+                    type="button"
+                    aria-label="사진 빼기"
+                    className="absolute right-2 top-2 h-8 w-8 rounded-full bg-black/55 text-sm text-white"
+                    onClick={() => removePhoto(receiptPath!)}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            )
           )}
-          {upload === 'uploading' && <p className="text-sm text-slate-600">사진을 올리는 중…</p>}
+          {upload === 'uploading' && !uploadMsg && <p className="text-sm text-slate-600">사진을 올리는 중…</p>}
           {uploadMsg && (
             <p
               className={`rounded-2xl p-3.5 text-sm ${
-                upload === 'failed' ? 'bg-amber-50 text-amber-800' : 'bg-teal-50 text-teal-800'
+                upload === 'failed'
+                  ? 'bg-amber-50 text-amber-800'
+                  : upload === 'uploading'
+                    ? 'bg-slate-100 text-slate-700'
+                    : 'bg-teal-50 text-teal-800'
               }`}
             >
               {uploadMsg}
@@ -297,71 +449,73 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         </Card>
 
         {/* 금액 */}
-        <Card className="space-y-4">
-          <SectionTitle>금액 (영수증 합계)</SectionTitle>
-          <div className="flex items-center gap-3">
-            <input
-              className="min-w-0 flex-1 border-b-2 border-slate-200 bg-transparent pb-1 text-3xl font-bold tracking-tight tabular-nums outline-none placeholder:text-slate-300 focus:border-teal-600"
-              inputMode="numeric"
-              aria-label="금액"
-              value={amount ? Number(amount).toLocaleString('ko-KR') : ''}
-              onChange={(e) => setAmount(digits(e.target.value))}
-              placeholder={photoOnly ? '자동 분석' : '0'}
-            />
-            <div className="w-28 shrink-0">
-              <Segmented
-                value={currency}
-                onChange={setCurrency}
-                options={[
-                  { value: 'JPY', label: '엔' },
-                  { value: 'KRW', label: '원' },
-                ]}
+        {!batch && (
+          <Card className="space-y-4">
+            <SectionTitle>금액 (영수증 합계)</SectionTitle>
+            <div className="flex items-center gap-3">
+              <input
+                className="min-w-0 flex-1 border-b-2 border-slate-200 bg-transparent pb-1 text-3xl font-bold tracking-tight tabular-nums outline-none placeholder:text-slate-300 focus:border-teal-600"
+                inputMode="numeric"
+                aria-label="금액"
+                value={amount ? Number(amount).toLocaleString('ko-KR') : ''}
+                onChange={(e) => setAmount(digits(e.target.value))}
+                placeholder={photoOnly ? '자동 분석' : '0'}
               />
-            </div>
-          </div>
-          {currency === 'JPY' && (
-            <div className="rounded-2xl bg-slate-50 p-3.5">
-              <div className="flex items-center gap-2">
-                <span className="shrink-0 text-sm text-slate-500">1엔 =</span>
-                <input
-                  className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-2 text-base tabular-nums outline-none focus:border-teal-600"
-                  inputMode="decimal"
-                  aria-label="환율"
-                  value={rate}
-                  placeholder="9.12"
-                  onChange={(e) => {
-                    setRate(e.target.value.replace(/[^\d.]/g, ''))
-                    setRateManual(true)
-                    setRateNote('직접 입력한 환율 (날짜를 바꿔도 그대로)')
-                  }}
+              <div className="w-28 shrink-0">
+                <Segmented
+                  value={currency}
+                  onChange={setCurrency}
+                  options={[
+                    { value: 'JPY', label: '엔' },
+                    { value: 'KRW', label: '원' },
+                  ]}
                 />
-                <span className="shrink-0 text-sm text-slate-500">원</span>
-                {rateE4 && !Number.isNaN(amountN) && (
-                  <span className="ml-auto text-sm font-semibold tabular-nums text-slate-700">
-                    ≈ {formatMoney(toKrw(amountN, 'JPY', rateE4), 'KRW')}
-                  </span>
-                )}
               </div>
-              <p className="mt-2 text-xs text-slate-500">
-                {rateNote}
-                {rateManual ? (
-                  <button
-                    type="button"
-                    className="ml-2 font-semibold text-teal-700"
-                    onClick={() => {
-                      setRateManual(false)
-                      setRateKey((k) => k + 1)
-                    }}
-                  >
-                    날짜 환율로
-                  </button>
-                ) : (
-                  <> · 카드 명세서 환율과 다르면 고쳐 주세요</>
-                )}
-              </p>
             </div>
-          )}
-        </Card>
+            {currency === 'JPY' && (
+              <div className="rounded-2xl bg-slate-50 p-3.5">
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 text-sm text-slate-500">1엔 =</span>
+                  <input
+                    className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-2 text-base tabular-nums outline-none focus:border-teal-600"
+                    inputMode="decimal"
+                    aria-label="환율"
+                    value={rate}
+                    placeholder="9.12"
+                    onChange={(e) => {
+                      setRate(e.target.value.replace(/[^\d.]/g, ''))
+                      setRateManual(true)
+                      setRateNote('직접 입력한 환율 (날짜를 바꿔도 그대로)')
+                    }}
+                  />
+                  <span className="shrink-0 text-sm text-slate-500">원</span>
+                  {rateE4 && !Number.isNaN(amountN) && (
+                    <span className="ml-auto text-sm font-semibold tabular-nums text-slate-700">
+                      ≈ {formatMoney(toKrw(amountN, 'JPY', rateE4), 'KRW')}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-2 text-xs text-slate-500">
+                  {rateNote}
+                  {rateManual ? (
+                    <button
+                      type="button"
+                      className="ml-2 font-semibold text-teal-700"
+                      onClick={() => {
+                        setRateManual(false)
+                        setRateKey((k) => k + 1)
+                      }}
+                    >
+                      날짜 환율로
+                    </button>
+                  ) : (
+                    <> · 카드 명세서 환율과 다르면 고쳐 주세요</>
+                  )}
+                </p>
+              </div>
+            )}
+          </Card>
+        )}
 
         {/* 기본 정보 */}
         <Card className="space-y-5">
@@ -374,12 +528,21 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
               ))}
             </div>
           </Field>
-          <Field label="가게명">
-            <input className={inputCls} value={store} onChange={(e) => setStore(e.target.value)} placeholder="一蘭 渋谷店" />
-          </Field>
-          <Field label="날짜">
-            <input type="date" className={inputCls} value={date} onChange={(e) => setDate(e.target.value)} />
-          </Field>
+          {!batch && (
+            <>
+              <Field label="가게명">
+                <input
+                  className={inputCls}
+                  value={store}
+                  onChange={(e) => setStore(e.target.value)}
+                  placeholder="一蘭 渋谷店"
+                />
+              </Field>
+              <Field label="날짜">
+                <input type="date" className={inputCls} value={date} onChange={(e) => setDate(e.target.value)} />
+              </Field>
+            </>
+          )}
         </Card>
 
         {/* 나누기 */}
@@ -397,15 +560,21 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
               ))}
             </div>
           </Field>
-          <Segmented
-            value={mode}
-            onChange={changeMode}
-            options={[
-              { value: 'equal', label: 'N빵' },
-              { value: 'items', label: '품목별' },
-            ]}
-          />
-          {(mode === 'items' || items.length > 0) && (
+          {batch ? (
+            <p className="text-xs text-slate-500">
+              사진마다 함께한 사람끼리 N빵으로 저장돼요. 품목별로 나누려면 분석이 끝난 뒤 지출을 열어 바꿔 주세요.
+            </p>
+          ) : (
+            <Segmented
+              value={mode}
+              onChange={changeMode}
+              options={[
+                { value: 'equal', label: 'N빵' },
+                { value: 'items', label: '품목별' },
+              ]}
+            />
+          )}
+          {!batch && (mode === 'items' || items.length > 0) && (
             <div className="space-y-3">
               <p className="text-xs text-slate-500">
                 {mode === 'equal'
@@ -439,12 +608,21 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
                           aria-label="품목 금액"
                           value={it.amount}
                           placeholder="0"
-                          onChange={(e) => updateItem(it.id, { amount: digits(e.target.value) })}
+                          onChange={(e) =>
+                            updateItem(it.id, {
+                              amount: digits(e.target.value),
+                            })
+                          }
                         />
                       </div>
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                         {trip.members.map((m) => (
-                          <Chip key={m.id} size="sm" active={ms.includes(m.id)} onClick={() => toggleItemMember(it.id, m.id)}>
+                          <Chip
+                            key={m.id}
+                            size="sm"
+                            active={ms.includes(m.id)}
+                            onClick={() => toggleItemMember(it.id, m.id)}
+                          >
                             {m.name}
                           </Chip>
                         ))}
@@ -473,7 +651,16 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
                     variant="ghost"
                     className="w-full"
                     onClick={() =>
-                      setItems([...items, { id: newId(), name: '', quantity: 1, amount: '', memberIds: [...participants] }])
+                      setItems([
+                        ...items,
+                        {
+                          id: newId(),
+                          name: '',
+                          quantity: 1,
+                          amount: '',
+                          memberIds: [...participants],
+                        },
+                      ])
                     }
                   >
                     + 품목 추가
@@ -505,28 +692,34 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         </Card>
 
         {/* 미리보기 */}
-        <Card>
-          <SectionTitle>사람별 몫</SectionTitle>
-          {error ? (
-            <p className="text-sm text-amber-700">{error}</p>
-          ) : photoOnly ? (
-            <p className="text-sm text-slate-500">금액은 영수증 분석이 끝나면 정해져요. 그 전에는 정산에 들어가지 않아요.</p>
-          ) : (
-            <ul className="space-y-2">
-              {trip.members
-                .filter((m) => shares[m.id])
-                .map((m) => (
-                  <li key={m.id} className="flex items-baseline justify-between">
-                    <span className={m.id === me ? 'font-semibold text-teal-800' : 'text-slate-700'}>
-                      {nameOf(m.id)}
-                      {m.id === me && ' (나)'}
-                    </span>
-                    <Amount className="text-base">{formatMoney(shares[m.id], currency)}</Amount>
-                  </li>
-                ))}
-            </ul>
-          )}
-        </Card>
+        {batch ? (
+          error && <p className="px-1 text-sm text-amber-700">{error}</p>
+        ) : (
+          <Card>
+            <SectionTitle>사람별 몫</SectionTitle>
+            {error ? (
+              <p className="text-sm text-amber-700">{error}</p>
+            ) : photoOnly ? (
+              <p className="text-sm text-slate-500">
+                금액은 영수증 분석이 끝나면 정해져요. 그 전에는 정산에 들어가지 않아요.
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {trip.members
+                  .filter((m) => shares[m.id])
+                  .map((m) => (
+                    <li key={m.id} className="flex items-baseline justify-between">
+                      <span className={m.id === me ? 'font-semibold text-teal-800' : 'text-slate-700'}>
+                        {nameOf(m.id)}
+                        {m.id === me && ' (나)'}
+                      </span>
+                      <Amount className="text-base">{formatMoney(shares[m.id], currency)}</Amount>
+                    </li>
+                  ))}
+              </ul>
+            )}
+          </Card>
+        )}
 
         {initial && (
           <Button variant="danger" className="w-full" onClick={remove}>
@@ -535,8 +728,18 @@ function ExpenseForm({ initial }: { initial?: Expense }) {
         )}
       </main>
       <div className="fixed inset-x-0 bottom-0 z-10 mx-auto max-w-md border-t border-slate-200 bg-white/95 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur">
-        <Button className="w-full" disabled={!draft || saving || upload === 'uploading'} onClick={save}>
-          {saving ? '저장 중…' : photoOnly ? '사진만 저장 (금액은 자동 분석)' : '저장'}
+        <Button
+          className="w-full"
+          disabled={(batch ? !!error : !draft) || saving || upload === 'uploading'}
+          onClick={save}
+        >
+          {saving
+            ? '저장 중…'
+            : batch
+              ? `사진 ${photos.length}장 저장 (지출 ${photos.length}건, 자동 분석)`
+              : photoOnly
+                ? '사진만 저장 (금액은 자동 분석)'
+                : '저장'}
         </Button>
       </div>
     </>
